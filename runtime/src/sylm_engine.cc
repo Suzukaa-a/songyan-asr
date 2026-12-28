@@ -55,6 +55,9 @@
 #endif
 #if defined(__aarch64__) && defined(__APPLE__)
 #include <sys/sysctl.h>
+#if !defined(__ARM_FEATURE_DOTPROD)
+#define SYLM_RUNTIME_DOTPROD 1
+#endif
 #if !defined(__ARM_FEATURE_MATMUL_INT8)
 #define SYLM_RUNTIME_I8MM 1
 #endif
@@ -594,7 +597,16 @@ __attribute__((target("dotprod"))) inline float dot_q4_four_groups(
 
 #if defined(SYLM_RUNTIME_DOTPROD)
 inline bool cpu_has_dotprod() {
-  static const bool has_dp = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+  static const bool has_dp = [] {
+#if defined(__APPLE__)
+    // A13 and A14 have SDOT without I8MM, and the generic iOS target enables neither.
+    int value = 0;
+    size_t size = sizeof(value);
+    return sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &size, nullptr, 0) == 0 && value != 0;
+#else
+    return (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#endif
+  }();
   return has_dp;
 }
 
