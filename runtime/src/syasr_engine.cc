@@ -50,6 +50,12 @@
 #ifndef HWCAP_ASIMDDP
 #define HWCAP_ASIMDDP (1UL << 20)
 #endif
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+// The generic Android and iOS targets predate SDOT, while nearly every phone in use has it.
+#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__)) && !defined(__ARM_FEATURE_DOTPROD)
+#define SYASR_RUNTIME_DOTPROD 1
 #endif
 
 namespace {
@@ -1231,7 +1237,7 @@ struct Q8ActBatch {
   }
 };
 
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
 inline bool cpu_has_dotprod() {
 #if defined(__ARM_FEATURE_DOTPROD)
   return true;
@@ -1241,9 +1247,16 @@ inline bool cpu_has_dotprod() {
 #else
   return false;
 #endif
+#elif defined(__APPLE__)
+  static const bool cached = [] {
+    int value = 0;
+    size_t size = sizeof(value);
+    return sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &size, nullptr, 0) == 0 && value != 0;
+  }();
+  return cached;
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 float dot_q4_g32_row_sdot(
@@ -1270,7 +1283,7 @@ float dot_q4_g32_row_sdot(
   return total;
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 void dot_q4_g32_row_sdot_4x(
@@ -1313,7 +1326,7 @@ void dot_q4_g32_row_sdot_4x(
   vst1q_f32(out4, vacc);
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 void dot_q4_g32_4rows_sdot(
@@ -1368,7 +1381,7 @@ void dot_q4_g32_4rows_sdot(
   vst1q_f32(out4, vacc);
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 void dot_i8_4rows_sdot(
@@ -1414,7 +1427,7 @@ void dot_i8_4rows_sdot(
   }
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 int32_t dot_i8_sdot(const int8_t* a, const int8_t* b, size_t cols) {
@@ -1438,7 +1451,7 @@ int32_t dot_i8_sdot(const int8_t* a, const int8_t* b, size_t cols) {
   return isum;
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 void dot_i8_sdot_4x(
@@ -1510,7 +1523,7 @@ inline float dot_q4_g32_row(
     const float* x,
     const Q8ActView* x_q8,
     size_t cols) {
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
   if (x_q8 != nullptr && cpu_has_dotprod()) {
     return dot_q4_g32_row_sdot(scales_f16, packed_q4, x_q8, cols);
   }
@@ -1569,7 +1582,7 @@ inline void unpack_q3_g32(const uint8_t* p, int8_t out[32]) {
   }
 }
 
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
 // Pure ARM64 NEON 32-weight Q3_G32 unpacker (zero scalar loops, zero stack traffic).
 inline void unpack_q3_g32_neon(
     const uint8_t* p,
@@ -1590,7 +1603,7 @@ inline void unpack_q3_g32_neon(
   w_hi = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(q_hi, b2_hi)), vbias4);
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 float dot_q3_g32_row_sdot(
@@ -1619,7 +1632,7 @@ float dot_q3_g32_row_sdot(
   return total;
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 void dot_q3_g32_row_sdot_4x(
@@ -1663,7 +1676,7 @@ void dot_q3_g32_row_sdot_4x(
   vst1q_f32(out4, vacc);
 }
 
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 void dot_q3_g32_4rows_sdot(
@@ -1722,7 +1735,7 @@ inline float dot_q3_g32_row(
     const float* x,
     const Q8ActView* x_q8,
     size_t cols) {
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
   if (x_q8 != nullptr && cpu_has_dotprod()) {
     return dot_q3_g32_row_sdot(scales_f16, packed_q3, x_q8, cols);
   }
@@ -1777,7 +1790,7 @@ void linear_batch(
     std::vector<float> x_rot;
     const float* x_eff = x_batch;
     bool use_q8 = false;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
     if (cpu_has_dotprod()) {
       use_q8 = true;
       x_q8.prepare(x_batch, batch, cols, hadamard_q4);
@@ -1795,7 +1808,7 @@ void linear_batch(
     // Read each 4bg32 weight row ONCE from DRAM and reuse across 4-token or 4-row NEON register tiles!
     pool.parallel_for(rows, [&](size_t r0, size_t r1) {
       size_t r = r0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
       if (use_q8 && batch == 1) {
         const size_t pk_stride = cols / 2;
         const Q8ActView v0 = x_q8.view(0);
@@ -1819,7 +1832,7 @@ void linear_batch(
         const uint8_t* pk_r = packed_base + r * (cols / 2);
         const float br = b ? b[r] : 0.0f;
         size_t bi = 0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
         if (use_q8) {
           for (; bi + 4 <= batch; bi += 4) {
             float o4[4];
@@ -1851,7 +1864,7 @@ void linear_batch(
     std::vector<float> x_rot;
     const float* x_eff = x_batch;
     bool use_q8 = false;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
     if (cpu_has_dotprod()) {
       use_q8 = true;
       x_q8.prepare(x_batch, batch, cols, hadamard_q4);
@@ -1868,7 +1881,7 @@ void linear_batch(
     }
     pool.parallel_for(rows, [&](size_t r0, size_t r1) {
       size_t r = r0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
       if (use_q8 && batch == 1) {
         const Q8ActView v0 = x_q8.view(0);
         for (; r + 4 <= r1; r += 4) {
@@ -1891,7 +1904,7 @@ void linear_batch(
         const uint8_t* pk_r = packed_base + r * pk_stride;
         const float br = b ? b[r] : 0.0f;
         size_t bi = 0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
         if (use_q8) {
           for (; bi + 4 <= batch; bi += 4) {
             float o4[4];
@@ -1928,7 +1941,7 @@ void linear_batch(
   } else if (w.dtype == TensorDtype::Q8Row) {
     const float* scales = reinterpret_cast<const float*>(w.data);
     const int8_t* q = reinterpret_cast<const int8_t*>(w.data + rows * sizeof(float));
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
     if (cpu_has_dotprod()) {
       // Quantize each activation row once with NEON and run 4-token tiled SDOT per weight row.
       std::vector<int8_t> x_q8(batch * cols);
@@ -2084,8 +2097,8 @@ inline void store_f32_as_q8_g32(const float* src, int8_t* dst_q, uint16_t* dst_s
   }
 }
 
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
-#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
+#if defined(SYASR_RUNTIME_DOTPROD)
 __attribute__((target("dotprod")))
 #endif
 float dot_q8_g32_kv_sdot(
@@ -2112,7 +2125,7 @@ inline float dot_q8_g32_kv(
     const int8_t* k_i8,
     const uint16_t* k_sc_f16,
     size_t hd) {
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
   if (cpu_has_dotprod()) {
     return dot_q8_g32_kv_sdot(q_i8, q_sc, k_i8, k_sc_f16, hd);
   }
@@ -2189,7 +2202,7 @@ void linear_pair_q4_batch(
   std::vector<float> x_rot;
   const float* x_eff = x_batch;
   bool use_q8 = false;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
   if (cpu_has_dotprod()) {
     use_q8 = true;
     x_q8.prepare(x_batch, batch, cols, hadamard_q4);
@@ -2209,7 +2222,7 @@ void linear_pair_q4_batch(
     auto run_range = [&](size_t start, size_t end, const uint16_t* sc_base, const uint8_t* pk_base,
                          size_t nrows, float* dst) {
       size_t r = start;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
       if (use_q8 && batch == 1) {
         const Q8ActView v0 = x_q8.view(0);
         for (; r + 4 <= end; r += 4) {
@@ -2240,7 +2253,7 @@ void linear_pair_q4_batch(
         const uint16_t* sc_r = sc_base + r * ng;
         const uint8_t* pk_r = pk_base + r * pk_stride;
         size_t bi = 0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
         if (use_q8) {
           for (; bi + 4 <= batch; bi += 4) {
             float o4[4];
@@ -2310,7 +2323,7 @@ void linear_swiglu_batch(
   std::vector<float> x_rot;
   const float* x_eff = x_batch;
   bool use_q8 = false;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
   if (cpu_has_dotprod()) {
     use_q8 = true;
     x_q8.prepare(x_batch, batch, cols, hadamard_q4);
@@ -2327,7 +2340,7 @@ void linear_swiglu_batch(
   }
   pool.parallel_for(rows, [&](size_t r0, size_t r1) {
     size_t r = r0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
     if (use_q8 && batch == 1) {
       const Q8ActView v0 = x_q8.view(0);
       for (; r + 4 <= r1; r += 4) {
@@ -2372,7 +2385,7 @@ void linear_swiglu_batch(
       const uint16_t* sc_u = sc_u_base + r * ng;
       const uint8_t* pk_u = pk_u_base + r * pk_stride;
       size_t bi = 0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
       if (use_q8) {
         for (; bi + 4 <= batch; bi += 4) {
           float g4[4], u4[4];
@@ -2479,7 +2492,7 @@ void argmax_q8_row_batch(
   std::vector<ArgmaxTop3> chunk_top3(static_cast<size_t>(n_chunks) * batch);
   const size_t stride = (rows + static_cast<size_t>(n_chunks) - 1) / static_cast<size_t>(n_chunks);
   [[maybe_unused]] const bool use_sdot =
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
       cpu_has_dotprod();
 #else
       false;
@@ -2491,7 +2504,7 @@ void argmax_q8_row_batch(
     const uint8_t* packed_base = emb.data + rows * ng * sizeof(uint16_t);
     Q8ActBatch x_q8;
     bool use_q8 = false;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
     if (use_sdot) {
       use_q8 = true;
       x_q8.prepare(x_batch, batch, cols, /*hadamard=*/false);
@@ -2504,7 +2517,7 @@ void argmax_q8_row_batch(
         const size_t r1 = std::min(rows, r0 + stride);
         ArgmaxTop3* lt = chunk_top3.data() + ci * batch;
         size_t r = r0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
         if (use_q8 && batch == 1) {
           const Q8ActView v0 = x_q8.view(0);
           for (; r + 4 <= r1; r += 4) {
@@ -2525,7 +2538,7 @@ void argmax_q8_row_batch(
           const uint16_t* sc_r = scales_base + r * ng;
           const uint8_t* pk_r = packed_base + r * pk_stride;
           size_t bi = 0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
           if (use_q8) {
             for (; bi + 4 <= batch; bi += 4) {
               float o4[4];
@@ -2577,7 +2590,7 @@ void argmax_q8_row_batch(
       const size_t r1 = std::min(rows, r0 + stride);
       ArgmaxTop3* lt = chunk_top3.data() + ci * batch;
       size_t r = r0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
       if (use_sdot && batch == 1) {
         const int8_t* xb = x_q8.data();
         for (; r + 4 <= r1; r += 4) {
@@ -2597,7 +2610,7 @@ void argmax_q8_row_batch(
         const int8_t* qr = q_base + r * cols;
         const float rsc = scales[r];
         size_t bi = 0;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
         if (use_sdot) {
           for (; bi + 4 <= batch; bi += 4) {
             int32_t o4[4];
@@ -2619,7 +2632,7 @@ void argmax_q8_row_batch(
         for (; bi < batch; ++bi) {
           int32_t isum = 0;
           const int8_t* xb = x_q8.data() + bi * cols;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
           if (use_sdot) {
             isum = dot_i8_sdot(qr, xb, cols);
           } else {
@@ -2923,7 +2936,7 @@ void conv2d_3x3_s2_p1_gelu(
   im2col.resize(std::min(n_pix, kPixTile) * k_elems);
   (void)pre_q8;
 
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
   if (c_in >= 64 && cpu_has_dotprod()) {
     Conv2dQ8Weight local_q8;
     const Conv2dQ8Weight* q8w = pre_q8;
@@ -3364,7 +3377,7 @@ void run_audio_encoder(
     // Pre-quantize conv2 & conv3 INT8 filter banks ONCE when >=2 chunks need computing AND not in low_memory mode.
     // In low_memory (iOS Jetsam) or 1-chunk streaming mode, quantize & free each layer sequentially to save ~8 MB peak!
     Conv2dQ8Weight w2_q8, w3_q8;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
     if (cpu_has_dotprod() && rem_chunks >= 2 && !low_mem) {
       if (w.conv1_w.shape[0] >= 64) w2_q8.prepare(w.conv2_w, w.conv1_w.shape[0], pool);
       if (w.conv2_w.shape[0] >= 64) w3_q8.prepare(w.conv3_w, w.conv2_w.shape[0], pool);
