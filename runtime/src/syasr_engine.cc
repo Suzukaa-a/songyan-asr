@@ -559,9 +559,12 @@ class JsonParser {
     return parse_string(out);
   }
 
-  bool parse_val(JsonVal& out) {
+  // An imported file must not be able to exhaust the stack.
+  static constexpr int kMaxDepth = 32;
+
+  bool parse_val(JsonVal& out, int depth = 0) {
     skip_ws();
-    if (pos_ >= s_.size()) return false;
+    if (pos_ >= s_.size() || depth > kMaxDepth) return false;
     char c = s_[pos_];
     if (c == '"') {
       out.kind = JsonVal::Str;
@@ -583,7 +586,7 @@ class JsonParser {
         if (pos_ >= s_.size() || s_[pos_] != ':') return false;
         ++pos_;
         JsonVal val;
-        if (!parse_val(val)) return false;
+        if (!parse_val(val, depth + 1)) return false;
         out.obj.emplace(std::move(key), std::move(val));
         skip_ws();
         if (pos_ >= s_.size()) return false;
@@ -606,7 +609,7 @@ class JsonParser {
       }
       while (pos_ < s_.size()) {
         JsonVal elem;
-        if (!parse_val(elem)) return false;
+        if (!parse_val(elem, depth + 1)) return false;
         out.arr.push_back(std::move(elem));
         skip_ws();
         if (pos_ >= s_.size()) return false;
@@ -1244,9 +1247,6 @@ inline bool cpu_has_dotprod() {
 #elif defined(__linux__)
   static const bool cached = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
   return cached;
-#else
-  return false;
-#endif
 #elif defined(__APPLE__)
   static const bool cached = [] {
     int value = 0;
@@ -1254,6 +1254,9 @@ inline bool cpu_has_dotprod() {
     return sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &size, nullptr, 0) == 0 && value != 0;
   }();
   return cached;
+#else
+  return false;
+#endif
 }
 
 #if defined(SYASR_RUNTIME_DOTPROD)
@@ -5293,8 +5296,17 @@ std::string apply_chinese_itn(const std::string& input) {
       size_t j = i;
       while (j < cps.size() && is_num_cp(cps[j])) ++j;
       int64_t iv = 0;
+      // "百度", "千万别", "几百块" and "十分感谢" are words, "十分之一" is a fraction. None of
+      // them states an exact quantity.
+      const auto next = [&](size_t k) { return k < cps.size() ? std::string_view(cps[k]) : std::string_view(); };
+      const auto before = i ? std::string_view(cps[i - 1]) : std::string_view();
+      const bool wordy = cps[i] == "百" || cps[i] == "千" || before == "几" || before == "幾" ||
+                         before == "数" || before == "數" ||
+                         (next(j) == "分" && (next(j + 1) == "之" ||
+                                              (j == i + 1 && cps[i] == "十" && next(j + 1) != "钟" &&
+                                               next(j + 1) != "鐘")));
       // Decide the whole expression before converting any suffix in isolation.
-      if (!parse_zh_int(cps, i, j, iv)) {
+      if (wordy || !parse_zh_int(cps, i, j, iv)) {
         literal(i, j);
         i = j;
         continue;
@@ -6054,6 +6066,12 @@ size_t reference_boundary(std::string_view input) {
 
 
 std::string edit_transcript(const syasr_postproc* pp, std::string_view input, ThreadPool* pool) {
+  // The user is waiting for this text, and every window can share the same helper thread.
+  std::unique_ptr<ThreadPool> owned_pool;
+  if (!pool) {
+    owned_pool = std::make_unique<ThreadPool>(2);
+    pool = owned_pool.get();
+  }
   const auto table = pp->codepoints;
   std::vector<size_t> offsets;
   std::vector<int32_t> ids;
@@ -6066,12 +6084,6 @@ std::string edit_transcript(const syasr_postproc* pp, std::string_view input, Th
     uint32_t cp = extra ? first & (0x7f >> (extra + 1)) : first;
     for (int j = 0; j < extra; ++j) {
       const auto ch = static_cast<uint8_t>(input[i++]);
-  // The user is waiting for this text, and every window can share the same helper thread.
-  std::unique_ptr<ThreadPool> owned_pool;
-  if (!pool) {
-    owned_pool = std::make_unique<ThreadPool>(2);
-    pool = owned_pool.get();
-  }
       if ((ch & 0xc0) != 0x80) return std::string(input);
       cp = (cp << 6) | (ch & 63);
     }

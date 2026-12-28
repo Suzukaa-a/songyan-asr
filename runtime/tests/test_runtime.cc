@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "songyan_asr.h"
+#include "../src/english_numerals.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,6 +34,19 @@ static bool check_dictation_numbers() {
       {"增加百分之二十五点六", "增加25.6%"},
       {"二零二六年五月三号", "2026年5月3号"},
       {"一点一滴", "一点一滴"},
+      {"我十分感谢你", "我十分感谢你"},
+      {"等我十分钟", "等我10分钟"},
+      {"下午三点二十分", "下午3点20分"},
+      {"千万别忘了", "千万别忘了"},
+      {"用百度搜一下", "用百度搜一下"},
+      {"涨了两个百分点", "涨了两个百分点"},
+      {"花了几百块", "花了几百块"},
+      {"来了几十个人", "来了几十个人"},
+      {"来了上千人", "来了上千人"},
+      {"只有十分之一", "只有十分之一"},
+      {"不到二十分之一", "不到二十分之一"},
+      {"一共三百块", "一共300块"},
+      {"晚上三百人", "晚上300人"},
   };
   bool ok = true;
   for (const auto& c : cases) {
@@ -39,6 +58,47 @@ static bool check_dictation_numbers() {
     }
   }
   return ok;
+}
+
+static bool check_english_numbers() {
+  const auto check = [](std::string text, std::string_view expected) {
+    const std::string raw = text;
+    songyan::mobile::english_numbers::format(text);
+    if (text == expected) return true;
+    std::fprintf(stderr, "FAIL: %s -> %s\n", raw.c_str(), text.c_str());
+    return false;
+  };
+  bool ok = check("minus three point zero five percent", "-3.05%") &
+            check("twenty-five basis points in twenty twenty four", "25 basis points in 2024") &
+            check("it is plus three degrees", "it is +3 degrees") &
+            check("two hundred to three hundred dollars", "200 to $300");
+  // An ordinal, the start of a range, a word that is also a sign, and a duration.
+  for (const auto* raw : {"the one hundred fiftieth anniversary", "one hundred and twenty first street",
+                          "two to three hundred dollars", "two or three thousand people",
+                          "between two and three million dollars", "milk plus two eggs",
+                          "I am positive one of them left", "for twenty fifteen minute sessions"})
+    ok &= check(raw, raw);
+  return ok;
+}
+
+// The app opens whatever file the user picked. Deep nesting must fail, not crash.
+static bool check_nested_index(const char* path) {
+  std::ifstream in(path, std::ios::binary);
+  std::string data(std::istreambuf_iterator<char>(in), {});
+  constexpr size_t header_end = 4 + 8 * 4 + 2 * 4 + 4 * 8;
+  if (data.size() < header_end) return false;
+  const uint64_t index[] = {data.size(), 1000005};
+  std::memcpy(data.data() + header_end - sizeof(index), index, sizeof(index));
+  data += "{\"a\":" + std::string(1000000, '[');
+  const auto copy = std::filesystem::temp_directory_path() / "songyan-nested.sypost";
+  std::ofstream(copy, std::ios::binary) << data;
+  char err[256]{};
+  auto* editor = syasr_postproc_open(copy.c_str(), err, sizeof(err));
+  std::filesystem::remove(copy);
+  if (!editor) return true;
+  syasr_postproc_close(editor);
+  std::fprintf(stderr, "FAIL: a nested index was accepted\n");
+  return false;
 }
 
 static bool check_standalone_editor(const char* path) {
@@ -123,9 +183,9 @@ static bool check_standalone_editor(const char* path) {
 }
 
 int main(int argc, char** argv) {
-  if (!check_dictation_numbers()) return 1;
+  if (!check_dictation_numbers() || !check_english_numbers()) return 1;
   if (argc < 2) return 0;
-  if (std::string_view(argv[1]) == "--editor") return argc == 3 && check_standalone_editor(argv[2]) ? 0 : 1;
+  if (std::string_view(argv[1]) == "--editor") return argc == 3 && check_standalone_editor(argv[2]) && check_nested_index(argv[2]) ? 0 : 1;
   char err[256] = {0};
   syasr_model_t* model = syasr_model_open(argv[1], err, sizeof(err));
   if (!model) {

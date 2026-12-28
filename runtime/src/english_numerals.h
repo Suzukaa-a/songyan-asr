@@ -59,6 +59,13 @@ inline bool fraction(View w) {
                     "ninth","ninths","tenth","tenths","hundredth","hundredths","thousandths"});
 }
 
+inline bool ordinal(View w) {
+  return one_of(w, {"first","second","eleventh","twelfth","thirteenth","fourteenth","fifteenth",
+                    "sixteenth","seventeenth","eighteenth","nineteenth","twentieth","thirtieth",
+                    "fortieth","fiftieth","sixtieth","seventieth","eightieth","ninetieth",
+                    "thousandth","millionth","billionth"});
+}
+
 inline std::vector<Word> split(View s) {
   std::vector<Word> out;
   out.reserve(s.size() / 5 + 2);
@@ -136,6 +143,7 @@ struct Parser {
     if (last < (zero ? 0 : 10) || (zero && last > 9) || number(pos) >= 0 ||
         measurement(at(pos)) ||
         one_of(at(pos), {"percent","per","dollar","dollars","euro","euros","point","vision",
+                         "minute","hour","day","week","month","year",
                          "days","people","pounds","feet","yards","points"})) {
       pos = saved;
       return -1;
@@ -155,8 +163,10 @@ struct Parser {
 
   // Do not consume just the first part of an identifier, date, fraction or malformed quantity.
   bool unfinished() const {
-    if (number(pos) >= 0 || fraction(at(pos)) || one_of(at(pos), {"oh","point","slash","dot"}))
+    if (number(pos) >= 0 || fraction(at(pos)) || ordinal(at(pos)) ||
+        one_of(at(pos), {"oh","point","slash","dot"}))
       return true;
+    if (at(pos) == "and" && (ordinal(at(pos+1)) || fraction(at(pos+1)))) return true;
     if (at(pos) == "and" && one_of(at(pos+1), {"a","one"}) &&
         one_of(at(pos+2), {"half","quarter","third"})) return true;
     const auto end = words[pos-1].end;
@@ -184,6 +194,8 @@ struct Parser {
       return {};
     if (sign && (start && (words[start-1].n >= 0 || digit(words[start-1].text.back()) ||
                            one_of(prev(), {"or","percent","plus","minus","positive","negative"})))) return {};
+    // "Milk plus two eggs" and "I am positive one of them left" use the word, not the sign.
+    if (positive && !prev().empty() && !one_of(prev(), {"is","was","at","to","of","from"})) return {};
     const auto first = pos;
     const bool indefinite = at(pos) == "a";
     Value n = sign ? -1 : year();
@@ -218,6 +230,9 @@ struct Parser {
       }
     }
     n += total;
+    // "Two to three hundred dollars" gives its unit once, for both ends of the range.
+    if (!is_year && (n >= 100 || !scale.empty()) && one_of(prev(), {"to","or","and"}) && start >= 2 &&
+        words[start-1].joined && words[start-2].n >= 1 && words[start-2].n < 100) return {};
     std::string result = std::to_string(n < 0 ? 0 : n);
     const bool point = take("point");
     if (point) {
