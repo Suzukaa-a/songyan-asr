@@ -6066,6 +6066,12 @@ std::string edit_transcript(const syasr_postproc* pp, std::string_view input, Th
     uint32_t cp = extra ? first & (0x7f >> (extra + 1)) : first;
     for (int j = 0; j < extra; ++j) {
       const auto ch = static_cast<uint8_t>(input[i++]);
+  // The user is waiting for this text, and every window can share the same helper thread.
+  std::unique_ptr<ThreadPool> owned_pool;
+  if (!pool) {
+    owned_pool = std::make_unique<ThreadPool>(2);
+    pool = owned_pool.get();
+  }
       if ((ch & 0xc0) != 0x80) return std::string(input);
       cp = (cp << 6) | (ch & 63);
     }
