@@ -29,8 +29,8 @@ Evaluated under identical text normalization and utterance-level macro MER (%) (
 
 | Model | Precision / Size | ASCEND CSW (250) | CS-Dialogue (350) | ASCEND ZH (111) | WenetSpeech-Yue (500) | WenetSpeech-Chuan (120) | ContextASR ZH (200) | ContextASR EN (200) | 7-Split Avg |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Songyan ASR** | **4-bit / 662 MB** | **11.26%** | **10.03%** | 8.13% | **4.95%** | **13.75%** | 4.33% | 14.48% | **9.56%** |
-| FireRedASR2-AED (upstream) | FP16 / ~2.3 GB | 13.38% | 11.67% | 9.40% | 5.00% | 14.82% | 4.04% | 14.43% | 10.39% |
+| **Songyan ASR** | **4-bit / 662 MB** | **11.38%** | **9.95%** | 8.12% | 5.10% | **14.41%** | 4.42% | 14.44% | **9.69%** |
+| FireRedASR2-AED (upstream) | FP16 / ~2.3 GB | 13.38% | 11.67% | 9.40% | **5.00%** | 14.82% | 4.04% | 14.43% | 10.39% |
 | Qwen3-ASR-0.6B | BF16 / ~1.2 GB | 15.38% | 13.30% | 11.73% | 8.40% | 17.69% | 2.70% | 7.23% | 10.92% |
 | Qwen3-ASR-1.7B | BF16 / ~3.4 GB | 14.64% | 14.09% | **8.08%** | 6.34% | 15.48% | **1.22%** | **3.85%** | **9.10%** |
 | Whisper-large-v3-turbo\* | FP16 / ~1.6 GB | 22.64% | 33.69% | 57.12% | 47.14% | 85.70% | 18.85% | 9.99% | 39.30% |
@@ -39,7 +39,7 @@ Evaluated under identical text normalization and utterance-level macro MER (%) (
 
 | Model | Precision / Size | Metro +10 dB | Road +10 dB | Opus 12 kbps | Metro +5 dB + Opus | Road +5 dB + Opus | 5-Scene Avg |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Songyan ASR** | **4-bit / 662 MB** | **15.92%** | **16.94%** | **17.55%** | **19.91%** | **21.16%** | **18.30%** |
+| **Songyan ASR** | **4-bit / 662 MB** | **16.05%** | **16.56%** | **17.87%** | **19.26%** | **18.34%** | **17.61%** |
 | FireRedASR2-AED (upstream) | FP16 / ~2.3 GB | 17.06% | 18.57% | 19.14% | 25.27% | 25.11% | 21.03% |
 | Qwen3-ASR-1.7B | BF16 / ~3.4 GB | 19.23% | 20.29% | 20.44% | 25.77% | 25.31% | 22.21% |
 | Qwen3-ASR-0.6B | BF16 / ~1.2 GB | 19.51% | 21.94% | 21.48% | 25.77% | 28.97% | 23.53% |
