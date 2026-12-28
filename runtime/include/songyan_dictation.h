@@ -52,6 +52,8 @@ SYM_API int sym_recording_append(sym_recording* take, const uint8_t* pcm, size_t
 /* Optional toolbar draft, on the same worker between append and finish.
    Returns UTF-8 bytes without a terminator or 0 while waiting for more speech.
    A draft can replace all earlier text. It never consumes the final reader.
+   Once the speaker pauses, the draft is the finished text, and finish returns
+   it at once if only silence follows.
    An interrupted preview returns SYM_CANCELLED and still permits finish. */
 SYM_API int sym_recording_preview(sym_recording* take, char* text, size_t capacity);
 /* Synchronous preview cancellation callback only. Nonzero means this

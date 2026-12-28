@@ -1984,6 +1984,66 @@ struct sym_recording {
     uint32_t english = 0;
   };
   std::unique_ptr<Prepared> prepared;
+
+  // The words usually end a moment before the button is released. Read the whole take in that
+  // silence, and keep the result for as long as nothing but silence follows it.
+  std::unique_ptr<Prepared> spoken;
+  uint64_t silence = 0;  // The most energy a silent frame of this take can have.
+  Clock::time_point next_spoken{};
+  float pace = 0;  // How long reading one second of audio takes on this device.
+  static constexpr uint32_t frame = hz / 50;
+
+  void measure(Clock::duration spent, uint32_t count) {
+    pace = std::chrono::duration<float>(spent).count() * hz / count;
+  }
+
+  uint64_t energy(uint32_t from, uint32_t to) const {
+    uint64_t sum = 0;
+    while (from < to) {
+      const auto* data = blocks[from / block].get() + from % block;
+      const auto n = std::min(block - from % block, to - from);
+      for (uint32_t i = 0; i < n; ++i) sum += uint32_t(int32_t(data[i]) * data[i]);
+      from += n;
+    }
+    return sum;
+  }
+
+  // The last frame overlaps the one before it, or the silence already heard before `from`.
+  bool silent(uint32_t from) const {
+    for (; from + frame < samples; from += frame)
+      if (energy(from, from + frame) > silence) return false;
+    return from == samples || energy(samples - frame, samples) <= silence;
+  }
+
+  int prepare_spoken() {
+    if (spoken) {
+      if (silent(spoken->end)) return SYM_OK;
+      spoken.reset();
+    }
+    const uint32_t count = samples - offset;
+    const auto start = Clock::now();
+    if (count < hz / 2 || start < next_spoken) return SYM_OK;
+    // 25 dB below the average, which the pauses themselves already pull down.
+    silence = energy(offset, samples) / count * frame / 316;
+    // A breath between clauses is no reason to hold up the drafts with a long read.
+    const auto gap = uint32_t(hz * std::clamp(pace * count / hz, .2f, .8f));
+    if (!silence || gap >= count || !silent(samples - gap)) return SYM_OK;
+    auto pending = std::make_unique<Prepared>();
+    pending->end = samples;
+    pending->review = review;
+    // Every packet this read needs is here, so a release lets it finish.
+    struct Clear {
+      uint32_t& samples;
+      ~Clear() { samples = 0; }
+    } clear{required_samples};
+    required_samples = samples;
+    const int rc = recognize(samples, pending.get());
+    const auto end = Clock::now();
+    next_spoken = end + (end - start);
+    measure(end - start, count);
+    if (rc == SYM_OK) spoken = std::move(pending);
+    return rc == SYM_CANCELLED ? rc : SYM_OK;
+  }
   uint32_t attempted_check = 0;
   uint32_t required_samples = 0;
   bool english_long = false;
@@ -2081,6 +2141,16 @@ struct sym_recording {
   }
 
   int decode(uint32_t end) {
+    if (spoken && end == samples && silent(spoken->end)) {
+      try { model->interrupt(); }
+      catch (const songyan::mobile::SpeechInterrupt::Cancelled&) { return SYM_CANCELLED; }
+      offset = end;
+      songyan::mobile::append_speech(transcript,spoken->text);
+      review = std::move(spoken->review);
+      spoken.reset();
+      return SYM_OK;
+    }
+    spoken.reset();
     if (prepared && prepared->end == end && end < samples) {
       try { model->interrupt(); }
       catch (const songyan::mobile::SpeechInterrupt::Cancelled&) { return SYM_CANCELLED; }
@@ -2201,6 +2271,26 @@ extern "C" int sym_recording_preview(sym_recording* take, char* text, size_t cap
   using Clock = sym_recording::Clock;
   constexpr auto hz = sym_recording::hz;
   constexpr uint32_t step = sym_recording::preview_step;
+  const auto show = [&](const std::string& draft) -> int {
+    std::string result = take->transcript;
+    songyan::mobile::append_speech(result, draft);
+    if (result.size() > capacity) return SYM_LIMIT;
+    std::memcpy(text, result.data(), result.size());
+    return int(result.size());
+  };
+  if (!take->router) {
+    try {
+      const bool known = take->spoken != nullptr;
+      if (const int rc = take->prepare_spoken(); rc != SYM_OK) return rc;
+      if (take->spoken) {
+        // A draft of more silence would say the same.
+        if (known) return take->idle();
+        take->last_preview = take->preview_from = take->spoken->end;
+        take->preview_prefix = take->spoken->text;
+        return show(take->preview_prefix);
+      }
+    } catch (const std::bad_alloc&) { return SYM_MEMORY; }
+  }
   if (take->samples - take->last_preview < step) return take->idle();
   const auto start = Clock::now();
   if (start < take->next_preview) return take->idle();
@@ -2229,6 +2319,7 @@ extern "C" int sym_recording_preview(sym_recording* take, char* text, size_t cap
       // previews. A slower device naturally makes fewer guesses.
       const auto end = Clock::now();
       take->next_preview = end + (end - start);
+      take->measure(end - start, count);
       take->model->interrupt();
       if (stop != SYM_EOS) return 0;
     }
@@ -2238,11 +2329,7 @@ extern "C" int sym_recording_preview(sym_recording* take, char* text, size_t cap
       take->preview_prefix = draft;
       take->preview_from = begin + count;
     }
-    std::string result = take->transcript;
-    songyan::mobile::append_speech(result, draft);
-    if (result.size() > capacity) return SYM_LIMIT;
-    std::memcpy(text, result.data(), result.size());
-    return int(result.size());
+    return show(draft);
   } catch (const songyan::mobile::SpeechInterrupt::Cancelled&) {
     return SYM_CANCELLED;
   } catch (const std::bad_alloc&) { return SYM_MEMORY; }
