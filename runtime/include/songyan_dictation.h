@@ -41,7 +41,9 @@ typedef struct sym_recording sym_recording;
 SYM_API int sym_recording_open(const sym_aed* model, sym_speech_router* router,
                                sym_recording** out);
 /* S only. Limit the attention workspace for a keyboard that already holds
-   a large input session. Select a fixed window of 6 to 10 seconds per take. */
+   a large input session. Select a fixed window of 6 to 10 seconds per take.
+   sym_recording_open reads long English in windows of up to 23 seconds and
+   needs about 12 MiB more for them. */
 SYM_API int sym_recording_open_windowed(const sym_aed* model, uint32_t seconds,
                                         sym_recording** out);
 /* Opt in before the first append. Only final decoding retains alternatives. */

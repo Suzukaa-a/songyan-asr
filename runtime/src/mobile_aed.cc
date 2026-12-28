@@ -1856,6 +1856,7 @@ struct sym_recording {
   uint32_t samples = 0;
   uint32_t offset = 0;
   const uint32_t window;
+  const bool may_extend;  // Long English windows cost another 12 MiB.
   const uint32_t stride;
   const uint32_t first_check;
   uint32_t check;
@@ -1910,8 +1911,8 @@ struct sym_recording {
     return 0;
   }
 
-  sym_recording(const sym_aed* m, sym_speech_router* r, uint32_t seconds)
-      : model(m), router(r), window(seconds * hz), stride(window - (seconds / 4) * hz),
+  sym_recording(const sym_aed* m, sym_speech_router* r, uint32_t seconds, bool extend)
+      : model(m), router(r), window(seconds * hz), may_extend(extend), stride(window - (seconds / 4) * hz),
         first_check(window + (!r && seconds == 10 ? 240 : 300) * hop), check(first_check) {}
 
   void copy_pcm(uint32_t& cursor, float* dst, uint32_t count, bool consume) {
@@ -2018,7 +2019,7 @@ struct sym_recording {
   // By now the first ten seconds are immutable. Keep the official cut and
   // its minimum tail unchanged, even if the user releases during this read.
   int prepare_pause() {
-    if (english_long || window != 10*hz || check != offset+first_check || attempted_check == check ||
+    if (english_long || !may_extend || check != offset+first_check || attempted_check == check ||
         samples - offset < window) return 0;
     attempted_check = check;
     const auto cut = pause();
@@ -2088,7 +2089,7 @@ struct sym_recording {
       songyan::mobile::append_speech(transcript,prepared->text);
       review = std::move(prepared->review);
       prepared.reset();
-    } else if (!english_long && offset == 0 && end < samples && window == 10*hz) {
+    } else if (!english_long && may_extend && offset == 0 && end < samples) {
       // Same English long-window hold when packets arrive without an idle
       // prepare_pause() pass (e.g., batch replay or busy UI thread).
       prepared.reset();
@@ -2125,14 +2126,14 @@ extern "C" uint32_t sym_recording_required_samples(const sym_recording* take) {
 extern "C" int sym_recording_open(const sym_aed* model, sym_speech_router* router,
                                    sym_recording** out) {
   if (!model || !out) return SYM_INVALID;
-  *out = new (std::nothrow) sym_recording(model, router, 10);
+  *out = new (std::nothrow) sym_recording(model, router, 10, !router);
   return *out ? SYM_OK : SYM_MEMORY;
 }
 
 extern "C" int sym_recording_open_windowed(const sym_aed* model, uint32_t seconds,
                                             sym_recording** out) {
   if (!model || !out || seconds < 6 || seconds > 10) return SYM_INVALID;
-  *out = new (std::nothrow) sym_recording(model, nullptr, seconds);
+  *out = new (std::nothrow) sym_recording(model, nullptr, seconds, false);
   return *out ? SYM_OK : SYM_MEMORY;
 }
 
@@ -2249,7 +2250,8 @@ extern "C" int sym_recording_preview(sym_recording* take, char* text, size_t cap
 
 extern "C" int sym_recording_finish(sym_recording* take, char* text, size_t capacity) {
   if (!take || take->finished || !text) return SYM_INVALID;
-  if (take->samples < 400) {
+  // Two encoder frames. With one, the decoder has no room for a word and its end mark.
+  if (take->samples < 1040) {
     take->finished = true;
     return 0;
   }
