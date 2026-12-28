@@ -36,6 +36,10 @@ cmake --build runtime/build -j
 ctest --test-dir runtime/build --output-on-failure
 ```
 
+## 致谢
+
+衷心感谢 [FireRedTeam](https://huggingface.co/FireRedTeam) 开源的 [FireRedASR2-AED](https://huggingface.co/FireRedTeam/FireRedASR2-AED)（[GitHub](https://github.com/FireRedTeam/FireRedASR2S)）。配套离线语音识别模型权重基于 FireRedASR2-AED 微调与量化而来。
+
 ## 许可
 
 Copyright © 2026 Suzukaa-a。
