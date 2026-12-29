@@ -14,78 +14,21 @@ concurrency:
 
 jobs:
   cpp:
-    name: C++ (${{ matrix.name }})
+    name: C++ (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Linux GCC
-            os: ubuntu-latest
-            compiler: gcc
-            cc: gcc
-            cxx: g++
-          - name: Linux Clang
-            os: ubuntu-latest
-            compiler: clang
-            cc: clang
-            cxx: clang++
-          - name: macOS ARM64
-            os: macos-14
-            compiler: apple-clang
-            cc: clang
-            cxx: clang++
-    env:
-      CC: ${{ matrix.cc }}
-      CXX: ${{ matrix.cxx }}
-      COMPILER_ID: ${{ matrix.compiler }}
-      CCACHE_DIR: ${{ runner.temp }}/ccache
-      CCACHE_MAXSIZE: 500M
-      CCACHE_COMPRESS: "1"
+        os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install build tools (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          if [ "$COMPILER_ID" = "clang" ]; then
-            sudo apt-get install -y --no-install-recommends ccache clang
-          else
-            sudo apt-get install -y --no-install-recommends ccache
-          fi
-
-      - name: Install build tools (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        run: brew install ccache
-
-      - name: Restore ccache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-${{ runner.os }}-${{ matrix.compiler }}-${{ hashFiles('runtime/CMakeLists.txt', 'runtime/include/**', 'runtime/src/**', 'runtime/tests/**') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.compiler }}-
-
-      - name: Reset ccache statistics
-        run: ccache --zero-stats
-
       - name: Configure and build runtime
         run: |
-          cmake -S runtime -B runtime/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER="$CXX" \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S runtime -B runtime/build -DCMAKE_BUILD_TYPE=Release
           cmake --build runtime/build --parallel
 
       - name: Run runtime tests
         run: ctest --test-dir runtime/build --output-on-failure
-
-      - name: Show ccache statistics
-        if: always()
-        run: ccache --show-stats
