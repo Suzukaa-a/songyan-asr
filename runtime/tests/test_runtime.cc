@@ -182,8 +182,61 @@ static bool check_standalone_editor(const char* path) {
   return ok;
 }
 
+static bool check_display_format() {
+  const struct { const char* text; const char* tight; const char* spaced; } cases[] = {
+      {"我很 like这样的设计", "我很like这样的设计", "我很 like 这样的设计"},
+      {"我很like这样的设计", "我很like这样的设计", "我很 like 这样的设计"},
+      {"请打开 wifi,然后连接 vpn.", "请打开wifi，然后连接VPN。", "请打开 wifi，然后连接 VPN。"},
+      {"今天 weather很好， let's go.", "今天weather很好，let's go。", "今天 weather 很好，let's go。"},
+      {"I like it. 真的吗? yes!", "I like it。真的吗？yes！", "I like it。真的吗？yes！"},
+      {"电话是123456.", "电话是123456。", "电话是123456。"},
+      {"涨了 3.5倍, 在 8:30开始", "涨了3.5倍，在8:30开始", "涨了3.5倍，在8:30开始"},
+      {"我用 node.js和 next.js.", "我用node.js和next.js。", "我用 node.js 和 next.js。"},
+      {"他在 the U.S. 工作", "他在the U.S.工作", "他在 the U.S. 工作"},
+      {"走 etc车道", "走ETC车道", "走 ETC 车道"},
+      {"我见了 Mr. Smith.", "我见了Mr. Smith。", "我见了 Mr. Smith。"},
+      {"我买了 iphone 15你呢", "我买了iphone 15你呢", "我买了 iphone 15 你呢"},
+      {"你好 今天开会", "你好 今天开会", "你好 今天开会"},
+      {"选项 a和选项 b你选哪个", "选项A和选项B你选哪个", "选项 A 和选项 B 你选哪个"},
+      {"把 usb插到 pc上", "把USB插到PC上", "把 USB 插到 PC 上"},
+      {"他做 it行业", "他做IT行业", "他做 IT 行业"},
+      {"i like it很好", "I like it很好", "I like it 很好"},
+      {"5g和 mp3和 3d", "5G和MP3和3D", "5G 和 MP3 和 3D"},
+      {"字母 abcd和 x y z", "字母ABCD和X Y Z", "字母 ABCD 和 X Y Z"},
+      {"发到 usb@api.com", "发到usb@api.com", "发到 usb@api.com"},
+      {"the api returns a json response.", "the API returns a json response.", nullptr},
+      {"my name is spelled l e o.", "my name is spelled L E O.", nullptr},
+      {"a b c d", "A B C D", nullptr},
+      {"i think i'm in the usa, it works", "I think I'm in the USA, it works", nullptr},
+      {"5 km at 8 pm on the 3rd in the 90s", "5 km at 8 pm on the 3rd in the 90s", nullptr},
+      {"ups and downs, etc.", "ups and downs, etc.", nullptr},
+      {"an x-ray and an e-mail", "an x-ray and an e-mail", nullptr},
+      {"iOS and GitHub", "iOS and GitHub", nullptr},
+      {"", "", nullptr},
+  };
+  bool ok = true;
+  const auto expect = [&](const char* text, int spaced, std::string_view expected) {
+    char out[256];
+    syasr_format_dictation(text, spaced, out, sizeof(out));
+    if (std::string_view(out) == expected) return;
+    std::fprintf(stderr, "FAIL: format(%s, %d) -> %s, expected %s\n", text, spaced, out,
+                 std::string(expected).c_str());
+    ok = false;
+  };
+  for (const auto& c : cases) {
+    const char* spaced = c.spaced ? c.spaced : c.tight;
+    expect(c.text, 0, c.tight);
+    expect(c.text, 1, spaced);
+    // Formatting again, or changing the setting, starts from the same words.
+    expect(c.tight, 0, c.tight);
+    expect(spaced, 1, spaced);
+    expect(spaced, 0, c.tight);
+  }
+  return ok;
+}
+
 int main(int argc, char** argv) {
-  if (!check_dictation_numbers() || !check_english_numbers()) return 1;
+  if (!check_dictation_numbers() || !check_english_numbers() || !check_display_format()) return 1;
   if (argc < 2) return 0;
   if (std::string_view(argv[1]) == "--editor") return argc == 3 && check_standalone_editor(argv[2]) && check_nested_index(argv[2]) ? 0 : 1;
   char err[256] = {0};
