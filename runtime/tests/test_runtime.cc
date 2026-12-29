@@ -235,8 +235,48 @@ static bool check_display_format() {
   return ok;
 }
 
+static bool check_ending() {
+  struct Case {
+    const char* text;
+    std::string_view off, longer;
+  };
+  static constexpr Case cases[] = {
+      {"我到了。", "我到了", "我到了"},
+      {"你吃了吗？", "你吃了吗", "你吃了吗"},
+      {"真的吗？！", "真的吗", "真的吗"},
+      {"好的，我马上到。", "好的，我马上到", "好的，我马上到"},
+      {"I'm on my way.", "I'm on my way", "I'm on my way"},
+      {"他在U.S.", "他在U.S.", "他在U.S."},
+      {"at 8 p.m.", "at 8 p.m.", "at 8 p.m."},
+      {"用node.js.", "用node.js", "用node.js"},
+      {"版本3.5。", "版本3.5", "版本3.5"},
+      {"他说“好”", "他说“好”", "他说“好”"},
+      {"嗯……", "嗯", "嗯"},
+      {"我到了 ", "我到了", "我到了"},
+      {"一二三四五六七八九十一二三四五。", "一二三四五六七八九十一二三四五", "一二三四五六七八九十一二三四五"},
+      {"一二三四五六七八九十一二三四五六。", "一二三四五六七八九十一二三四五六", "一二三四五六七八九十一二三四五六。"},
+      {"。", "", ""},
+      {"", "", ""},
+  };
+  bool ok = true;
+  const auto expect = [&](std::string text, int ending, std::string_view expected) {
+    const std::string before = text;
+    const size_t n = syasr_trim_ending(text.data(), text.size(), ending);
+    if (n <= before.size() && std::string_view(text.c_str(), n) == expected && text[n] == 0) return;
+    std::fprintf(stderr, "FAIL: ending(%s, %d) -> %s\n", before.c_str(), ending, text.c_str());
+    ok = false;
+  };
+  for (const auto& c : cases) {
+    expect(c.text, SYASR_ENDING_OFF, c.off);
+    expect(c.text, SYASR_ENDING_LONG, c.longer);
+    expect(c.text, SYASR_ENDING_ON, c.text);
+  }
+  return ok;
+}
+
 int main(int argc, char** argv) {
-  if (!check_dictation_numbers() || !check_english_numbers() || !check_display_format()) return 1;
+  if (!check_dictation_numbers() || !check_english_numbers() || !check_display_format() ||
+      !check_ending()) return 1;
   if (argc < 2) return 0;
   if (std::string_view(argv[1]) == "--editor") return argc == 3 && check_standalone_editor(argv[2]) && check_nested_index(argv[2]) ? 0 : 1;
   char err[256] = {0};
