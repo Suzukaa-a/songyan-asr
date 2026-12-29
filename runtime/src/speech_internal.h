@@ -282,5 +282,7 @@ struct Acoustic {
 int open_ctc(const Header& keyboard, const char* path, std::unique_ptr<Acoustic>& out);
 #endif
 int open_acoustic(const Header& keyboard, const char* path, std::unique_ptr<Acoustic>& out);
+float log_mel_spectrum(const float* pcm, uint32_t samples, uint32_t offset, uint32_t n,
+                       const float* hann, const float* bank, float* out);
 
 }  // namespace songyan::mobile

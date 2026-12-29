@@ -192,36 +192,7 @@ Floats Audio::mel(const float* pcm, uint32_t samples) const {
 }
 
 float Audio::spectrum(const float* pcm, uint32_t samples, uint32_t offset, uint32_t n, float* out) const {
-  // Centered reflection and the periodic Hann window match the feature extractor used in training.
-  Floats cos(FFT*BINS), sin(FFT*BINS);
-  for (uint32_t k = 0; k < BINS; ++k) {
-    for (uint32_t j = 0; j < FFT; ++j) {
-      const double angle = (2. * std::numbers::pi / FFT) * ((j*k) % FFT);
-      cos[k*FFT+j] = float(std::cos(angle)) * hann[j];
-      sin[k*FFT+j] = float(std::sin(angle)) * hann[j];
-    }
-  }
-  float peak = -10.f;
-  for (uint32_t t = 0; t < n; ++t) {
-    float frame[FFT], power[BINS];
-    for (int j = 0; j < int(FFT); ++j) {
-      int a = int(offset+t*160) + j - int(FFT/2);
-      if (a < 0) a = -a;
-      if (a >= int(samples)) a = int(2*samples)-2-a;
-      frame[j] = pcm[a];
-    }
-    for (uint32_t b = 0; b < BINS; ++b) {
-      float re = dot(frame, cos.data()+b*FFT, FFT);
-      float im = dot(frame, sin.data()+b*FFT, FFT);
-      power[b] = re*re + im*im;
-    }
-    for (uint32_t m = 0; m < MEL; ++m) {
-      const float v = std::log10(std::max(1.e-10f, dot(bank+m*BINS, power, BINS)));
-      out[t*MEL+m] = v;
-      peak = std::max(peak, v);
-    }
-  }
-  return peak;
+  return log_mel_spectrum(pcm, samples, offset, n, hann, bank, out);
 }
 
 void Audio::subsample_chunk(const float* mel, uint32_t count, uint32_t valid, float* out) const {
@@ -537,7 +508,146 @@ void Audio::cross(uint32_t i, float* hidden) {
   for (uint32_t j = 0; j < d; ++j) hidden[j] += r.gate[j] * x[j];
 }
 
+struct Bluestein400 {
+  static constexpr uint32_t N = FFT, M = 1024;
+  float twiddle_re[M]{}, twiddle_im[M]{};
+  uint16_t reverse[M];
+  float chirp_re[N], chirp_im[N];
+  float kernel_re[M]{}, kernel_im[M]{};
+
+  Bluestein400() {
+    const double tau = 2.0 * std::numbers::pi;
+    for (uint32_t half = 1; half < M; half <<= 1) {
+      const double step = tau / double(half << 1);
+      for (uint32_t j = 0; j < half; ++j) {
+        twiddle_re[half + j] = float(std::cos(step * j));
+        twiddle_im[half + j] = float(-std::sin(step * j));
+      }
+    }
+    for (uint32_t i = 0; i < M; ++i) {
+      uint32_t j = 0;
+      for (uint32_t k = 1; k < M; k <<= 1) j = 2 * j + ((i & k) != 0);
+      reverse[i] = uint16_t(j);
+    }
+
+    // Precompute chirp and convolution kernel in double precision for accuracy.
+    double k_re[M]{}, k_im[M]{};
+    k_re[reverse[0]] = 1.0;
+    for (uint32_t j = 0; j < N; ++j) {
+      const double angle = (std::numbers::pi / N) * ((j * j) % (2 * N));
+      const double c = std::cos(angle);
+      const double s = -std::sin(angle);
+      chirp_re[j] = float(c);
+      chirp_im[j] = float(s);
+      if (j > 0) {
+        k_re[reverse[j]] = c;
+        k_im[reverse[j]] = -s;
+        k_re[reverse[M - j]] = c;
+        k_im[reverse[M - j]] = -s;
+      }
+    }
+    for (uint32_t half = 1; half < M; half <<= 1) {
+      const uint32_t len = half << 1;
+      const double step = tau / double(len);
+      for (uint32_t j = 0; j < half; ++j) {
+        const double c = std::cos(step * j);
+        const double s = -std::sin(step * j);
+        for (uint32_t base = 0; base < M; base += len) {
+          const uint32_t a = base + j, b = a + half;
+          const double x = c * k_re[b] - s * k_im[b];
+          const double y = s * k_re[b] + c * k_im[b];
+          k_re[b] = k_re[a] - x;
+          k_im[b] = k_im[a] - y;
+          k_re[a] += x;
+          k_im[a] += y;
+        }
+      }
+    }
+    constexpr double inv_m = 1.0 / double(M);
+    for (uint32_t i = 0; i < M; ++i) {
+      kernel_re[i] = float(k_re[i] * inv_m);
+      kernel_im[i] = float(k_im[i] * inv_m);
+    }
+  }
+
+  template <bool Inverse>
+  void fft(float* __restrict re, float* __restrict im) const {
+    for (uint32_t half = 1; half < M; half <<= 1) {
+      const uint32_t len = half << 1;
+      const float* __restrict wr = twiddle_re + half;
+      const float* __restrict wi = twiddle_im + half;
+      for (uint32_t base = 0; base < M; base += len) {
+        float* __restrict ra = re + base;
+        float* __restrict ia = im + base;
+        float* __restrict rb = ra + half;
+        float* __restrict ib = ia + half;
+        for (uint32_t j = 0; j < half; ++j) {
+          const float c = wr[j];
+          const float s = Inverse ? -wi[j] : wi[j];
+          const float x = c * rb[j] - s * ib[j];
+          const float y = s * rb[j] + c * ib[j];
+          rb[j] = ra[j] - x;
+          ib[j] = ia[j] - y;
+          ra[j] += x;
+          ia[j] += y;
+        }
+      }
+    }
+  }
+
+  void power(const float* frame, float* out) const {
+    float re[M]{}, im[M]{};
+    for (uint32_t j = 0; j < N; ++j) {
+      const uint32_t r = reverse[j];
+      re[r] = frame[j] * chirp_re[j];
+      im[r] = frame[j] * chirp_im[j];
+    }
+    fft<false>(re, im);
+    for (uint32_t i = 0; i < M; ++i) {
+      const float a = re[i], b = im[i];
+      const float c = kernel_re[i], d = kernel_im[i];
+      re[i] = a * c - b * d;
+      im[i] = a * d + b * c;
+    }
+    for (uint32_t i = 0; i < M; ++i) {
+      const uint32_t r = reverse[i];
+      if (i < r) {
+        std::swap(re[i], re[r]);
+        std::swap(im[i], im[r]);
+      }
+    }
+    fft<true>(re, im);
+    // |chirp_b| == 1, so post-chirp multiplication does not change squared magnitude.
+    for (uint32_t b = 0; b < BINS; ++b) {
+      out[b] = re[b] * re[b] + im[b] * im[b];
+    }
+  }
+};
+
 }  // namespace
+
+float log_mel_spectrum(const float* pcm, uint32_t samples, uint32_t offset, uint32_t n,
+                       const float* hann, const float* bank, float* out) {
+  // Centered reflection and the periodic Hann window match the feature extractor used in training.
+  static const Bluestein400 plan;
+  float peak = -10.f;
+  for (uint32_t t = 0; t < n; ++t) {
+    float frame[FFT], power[BINS];
+    for (int j = 0; j < int(FFT); ++j) {
+      int a = int(offset + t * 160) + j - int(FFT / 2);
+      if (a < 0) a = -a;
+      if (a >= int(samples)) a = int(2 * samples) - 2 - a;
+      frame[j] = pcm[a] * hann[j];
+    }
+    plan.power(frame, power);
+    for (uint32_t m = 0; m < MEL; ++m) {
+      const float v = std::log10(std::max(1.e-10f, dot(bank + m * BINS, power, BINS)));
+      out[t * MEL + m] = v;
+      peak = std::max(peak, v);
+    }
+  }
+  return peak;
+}
 
 int open_acoustic(const Header& keyboard, const char* path, std::unique_ptr<Acoustic>& out) {
 #if !defined(SONGYAN_QUANT_KERNELS_ONLY)

@@ -61,4 +61,9 @@ if(SONGYAN_ASR_BUILD_TESTS)
 
   add_executable(syasr_bench tests/bench_wav.cc)
   target_link_libraries(syasr_bench PRIVATE songyan_asr)
+
+  add_executable(test_audio_spectrum tests/test_audio_spectrum.cc)
+  target_link_libraries(test_audio_spectrum PRIVATE songyan_speech)
+  target_include_directories(test_audio_spectrum PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME audio_spectrum COMMAND test_audio_spectrum)
 endif()
