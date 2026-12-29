@@ -2716,6 +2716,23 @@ inline float mel_to_hz_slaney(float mel) {
   return (mel >= min_log_mel) ? (min_log_hz * std::exp(logstep * (mel - min_log_mel))) : (mel * f_sp);
 }
 
+// Incremental raw (pre-clamp) log10 Mel frame cache stored per syasr_session.
+// Stored time-major [num_frames, n_mels] so appending new frames is O(new_frames) with zero re-striding.
+struct MelCache {
+  MmapBuf<float> raw_tf;
+  std::vector<float> frame_max;
+  size_t num_frames = 0;
+  size_t pcm_samples = 0;
+
+  void release() {
+    raw_tf.release();
+    frame_max.clear();
+    frame_max.shrink_to_fit();
+    num_frames = 0;
+    pcm_samples = 0;
+  }
+};
+
 struct MelExtractor {
   int n_mels = 128;
   std::vector<float> hann;
@@ -2769,40 +2786,149 @@ struct MelExtractor {
   }
 
   // Extract full Whisper-compatible [n_mels, T] log-Mel from a PCM utterance (exact center reflect pad).
+  // When `cache` is provided, reuses raw pre-clamp log10 frames whose DFT window did not touch the
+  // right-edge reflect padding of the previous call, computing DFT only for new + right-edge frames.
   void extract_utterance(
       const std::vector<float>& pcm,
       MmapBuf<float>& out_mel_ft,
       size_t& out_frames,
       ThreadPool& pool,
       float* out_max_log = nullptr,
-      size_t max_samples = 0) const {
+      size_t max_samples = 0,
+      MelCache* cache = nullptr) const {
     const size_t n = (max_samples > 0 && max_samples < pcm.size()) ? max_samples : pcm.size();
     if (n == 0) {
       out_mel_ft.release();
       out_frames = 0;
       if (out_max_log) *out_max_log = -1e30f;
+      if (cache) cache->release();
       return;
     }
-    constexpr int kPad = kFftSize / 2; // 200
+    constexpr size_t kPad = static_cast<size_t>(kFftSize / 2); // 200
+    constexpr size_t kFft = static_cast<size_t>(kFftSize);
+    constexpr size_t kHop = static_cast<size_t>(kHopLength);
+    const size_t n_mels_u = static_cast<size_t>(n_mels);
+
+    const size_t raw_frames = (n + 2 * kPad - kFft) / kHop + 1;
+    out_frames = raw_frames > 1 ? (raw_frames - 1) : raw_frames;
+
+    if (cache != nullptr) {
+      // Frames strictly inside pcm[0 .. min(prev_n, n) - 1] (and with invariant left reflect pad
+      // when min_n > kPad) have bit-exact identical DFT inputs and raw log10 Mel values.
+      const size_t min_n = std::min(cache->pcm_samples, n);
+      size_t safe_frames = 0;
+      if (cache->num_frames > 0 && min_n > kPad &&
+          cache->raw_tf.size() >= cache->num_frames * n_mels_u &&
+          cache->frame_max.size() >= cache->num_frames) {
+        const size_t interior = (min_n - kPad) / kHop + 1;
+        safe_frames = std::min({cache->num_frames, out_frames, interior});
+      }
+
+      cache->raw_tf.resize(out_frames * n_mels_u);
+      cache->frame_max.resize(out_frames, -1e30f);
+
+      if (safe_frames < out_frames) {
+        // Build reflect-padded PCM ONLY for the frames [safe_frames, out_frames).
+        const size_t pad_start = safe_frames * kHop;
+        const size_t pad_end = (out_frames - 1) * kHop + kFft;
+        const size_t slice_len = pad_end - pad_start;
+        MmapBuf<float> padded_slice;
+        padded_slice.resize(slice_len);
+        float* ps = padded_slice.data();
+
+        // Left reflect-pad region: p in [pad_start, min(pad_end, kPad))
+        if (pad_start < kPad) {
+          const size_t p_hi = std::min(pad_end, kPad);
+          for (size_t p = pad_start; p < p_hi; ++p) {
+            const size_t src = std::min(n - 1, kPad - p);
+            ps[p - pad_start] = pcm[src];
+          }
+        }
+        // Interior PCM region: p in [max(pad_start, kPad), min(pad_end, kPad + n))
+        {
+          const size_t p_lo = std::max(pad_start, kPad);
+          const size_t p_hi = std::min(pad_end, kPad + n);
+          if (p_lo < p_hi) {
+            std::memcpy(ps + (p_lo - pad_start), pcm.data() + (p_lo - kPad), (p_hi - p_lo) * sizeof(float));
+          }
+        }
+        // Right reflect-pad region: p in [max(pad_start, kPad + n), pad_end)
+        if (pad_end > kPad + n) {
+          const size_t p_lo = std::max(pad_start, kPad + n);
+          for (size_t p = p_lo; p < pad_end; ++p) {
+            const size_t i = p - (kPad + n);
+            const size_t src_r = (n > i + 2) ? (n - 2 - i) : 0;
+            ps[p - pad_start] = pcm[src_r];
+          }
+        }
+
+        const size_t new_frames = out_frames - safe_frames;
+        float* raw_ptr = cache->raw_tf.data();
+        pool.parallel_for(new_frames, [&](size_t dt0, size_t dt1) {
+          float mag2[kNumBins];
+          for (size_t dt = dt0; dt < dt1; ++dt) {
+            const size_t t = safe_frames + dt;
+            const float* frame = ps + dt * kHop;
+            for (int k = 0; k < kNumBins; ++k) {
+              const float re = dot_f32(dft_cos.data() + static_cast<size_t>(k) * kFftSize, frame, kFftSize);
+              const float im = dot_f32(dft_sin.data() + static_cast<size_t>(k) * kFftSize, frame, kFftSize);
+              mag2[k] = re * re + im * im;
+            }
+            float local_max = -1e30f;
+            float* dst_t = raw_ptr + t * n_mels_u;
+            for (int m = 0; m < n_mels; ++m) {
+              const float e = std::max(1e-10f, dot_f32(mel_fb.data() + static_cast<size_t>(m) * kNumBins, mag2, kNumBins));
+              const float lv = std::log10(e);
+              dst_t[static_cast<size_t>(m)] = lv;
+              if (lv > local_max) local_max = lv;
+            }
+            cache->frame_max[t] = local_max;
+          }
+        });
+      }
+
+      cache->num_frames = out_frames;
+      cache->pcm_samples = n;
+
+      float max_log = -1e30f;
+      for (size_t t = 0; t < out_frames; ++t) {
+        if (cache->frame_max[t] > max_log) max_log = cache->frame_max[t];
+      }
+      if (out_max_log) *out_max_log = max_log;
+      const float floor_log = max_log - 8.0f;
+
+      out_mel_ft.resize(n_mels_u * out_frames);
+      float* mel_ptr = out_mel_ft.data();
+      const float* raw_ptr = cache->raw_tf.data();
+      pool.parallel_for(n_mels_u, [&](size_t m0, size_t m1) {
+        for (size_t m = m0; m < m1; ++m) {
+          float* dst_row = mel_ptr + m * out_frames;
+          for (size_t t = 0; t < out_frames; ++t) {
+            const float lv = raw_ptr[t * n_mels_u + m];
+            dst_row[t] = (std::max(lv, floor_log) + 4.0f) * 0.25f;
+          }
+        }
+      });
+      return;
+    }
+
     MmapBuf<float> padded;
     padded.assign_zero(n + 2 * kPad);
-    for (int i = 0; i < kPad; ++i) {
-      size_t src = std::min(n - 1, static_cast<size_t>(kPad - i));
-      padded[static_cast<size_t>(i)] = pcm[src];
-      size_t src_r = (n > static_cast<size_t>(i + 2)) ? (n - 2 - static_cast<size_t>(i)) : 0;
-      padded[kPad + n + static_cast<size_t>(i)] = pcm[src_r];
+    for (size_t i = 0; i < kPad; ++i) {
+      size_t src = std::min(n - 1, kPad - i);
+      padded[i] = pcm[src];
+      size_t src_r = (n > i + 2) ? (n - 2 - i) : 0;
+      padded[kPad + n + i] = pcm[src_r];
     }
     std::memcpy(padded.data() + kPad, pcm.data(), n * sizeof(float));
 
-    const size_t raw_frames = (padded.size() - kFftSize) / kHopLength + 1;
-    out_frames = raw_frames > 1 ? (raw_frames - 1) : raw_frames;
-    out_mel_ft.assign_zero(static_cast<size_t>(n_mels) * out_frames);
+    out_mel_ft.assign_zero(n_mels_u * out_frames);
 
     std::vector<float> frame_max(out_frames, -1e30f);
     pool.parallel_for(out_frames, [&](size_t t0, size_t t1) {
       float mag2[kNumBins];
       for (size_t t = t0; t < t1; ++t) {
-        const float* frame = padded.data() + t * kHopLength;
+        const float* frame = padded.data() + t * kHop;
         for (int k = 0; k < kNumBins; ++k) {
           const float re = dot_f32(dft_cos.data() + static_cast<size_t>(k) * kFftSize, frame, kFftSize);
           const float im = dot_f32(dft_sin.data() + static_cast<size_t>(k) * kFftSize, frame, kFftSize);
@@ -3102,10 +3228,23 @@ struct syasr_session {
   std::vector<float> pcm_utterance;
   size_t samples_since_draft = 0;
 
-  // Incremental 100-frame Conv2D chunk cache (avoids recomputing completed 1.0s chunks across stream_feed -> finish!)
+  // Incremental raw log10 Mel frame cache (avoids recomputing DFT for already-extracted frames).
+  MelCache mel_cache;
+
+  // Incremental 100-frame Conv2D chunk cache for the active tail window (avoids recomputing completed 1.0s chunks).
   MmapBuf<float> cached_conv_flat;
+  size_t cached_conv_base_chunk = 0;
   size_t cached_conv_chunks = 0;
   float cached_mel_max_log = -1e30f;
+  float cached_mel_max_log_max = -1e30f;
+
+  // Incremental completed 104-token (8.0s) encoder window cache (bidirectional_104 mode).
+  // Stores projected audio_embeds [cached_enc_toks * dec_dim] so completed windows skip Conv2D,
+  // subsampler_out, all encoder transformer layers, enc_ln_post, proj1, and proj2.
+  MmapBuf<float> cached_enc_embeds;
+  size_t cached_enc_toks = 0;
+  float cached_enc_mel_max_log_min = -1e30f;
+  float cached_enc_mel_max_log_max = -1e30f;
 
   // Streaming VAD & cheap DSP front-end state (sample-accurate so chunk size doesn't skew detection!)
   bool speech_active = false;
@@ -3132,6 +3271,12 @@ struct syasr_session {
   size_t audio_end_kv_pos = 0;
   bool has_prefilled_audio = false;
 
+  // Causal decoder KV prefix cache metadata: tracks invariant [prefix + completed audio windows] in KV.
+  std::vector<int32_t> cached_kv_prefix_ids;
+  size_t cached_kv_audio_toks = 0;
+  float cached_kv_mel_max_log_min = -1e30f;
+  float cached_kv_mel_max_log_max = -1e30f;
+
   // Cached decoded transcripts, speculative prefix IDs & freshness watermark
   std::string last_smooth;
   std::string last_verbatim;
@@ -3153,6 +3298,37 @@ struct syasr_session {
 };
 
 namespace {
+
+inline void invalidate_kv_prefix_cache(syasr_session& s) {
+  s.cached_kv_prefix_ids.clear();
+  s.cached_kv_audio_toks = 0;
+  s.cached_kv_mel_max_log_min = -1e30f;
+  s.cached_kv_mel_max_log_max = -1e30f;
+}
+
+inline void release_kv_buffers(syasr_session& s) {
+  s.kv_f16.release();
+  s.kv_q8.release();
+  s.kv_sc.release();
+  s.kv_capacity = 0;
+  s.kv_len = 0;
+  s.audio_end_kv_pos = 0;
+  s.has_prefilled_audio = false;
+  invalidate_kv_prefix_cache(s);
+}
+
+inline void release_incremental_feature_caches(syasr_session& s) {
+  s.mel_cache.release();
+  s.cached_conv_flat.release();
+  s.cached_conv_base_chunk = 0;
+  s.cached_conv_chunks = 0;
+  s.cached_mel_max_log = -1e30f;
+  s.cached_mel_max_log_max = -1e30f;
+  s.cached_enc_embeds.release();
+  s.cached_enc_toks = 0;
+  s.cached_enc_mel_max_log_min = -1e30f;
+  s.cached_enc_mel_max_log_max = -1e30f;
+}
 
 bool parse_tensor_index(syasr_model& m, char* err_buf, size_t err_cap) {
   const auto* base = static_cast<const uint8_t*>(m.mapped);
@@ -3308,7 +3484,11 @@ void run_audio_encoder(
     bool bidirectional_104 = false,
     syasr_session* cache_sess = nullptr,
     float mel_max_log = -1e30f,
-    float cache_max_log_tol = 1e-5f) {
+    float cache_max_log_tol = 1e-5f,
+    size_t* out_reused_enc_toks = nullptr,
+    size_t* out_stable_enc_toks = nullptr,
+    float* out_stable_mel_min = nullptr,
+    float* out_stable_mel_max = nullptr) {
   const auto& w = m.weights;
   const bool hadamard_q4 = (m.hdr.flags & kFlagHadamardG32) != 0;
   const size_t n_mels = m.hdr.n_mels;
@@ -3317,6 +3497,10 @@ void run_audio_encoder(
   const size_t e_hd = ed / e_heads;
   const size_t e_ff = m.hdr.enc_ffn_dim;
   const size_t dd = m.hdr.dec_dim;
+  if (out_reused_enc_toks) *out_reused_enc_toks = 0;
+  if (out_stable_enc_toks) *out_stable_enc_toks = 0;
+  if (out_stable_mel_min) *out_stable_mel_min = -1e30f;
+  if (out_stable_mel_max) *out_stable_mel_max = -1e30f;
   if (t_frames == 0) {
     out_audio_embeds.release();
     out_ta = 0;
@@ -3324,12 +3508,24 @@ void run_audio_encoder(
   }
 
   constexpr size_t kChunkFrames = 100;
-  constexpr size_t kChunkTokens = 13; // post_cnn_length(100) == 13
+  constexpr size_t kChunkTokens = 13;       // post_cnn_length(100) == 13
+  constexpr size_t kBidirWindowFrames = 800; // 8 * 100 frames = 8.0s
+  constexpr size_t kBidirWindowTokens = 104; // 8 * 13 tokens
   const size_t num_chunks = (t_frames + kChunkFrames - 1) / kChunkFrames;
   const size_t rem_frames = t_frames - (num_chunks - 1) * kChunkFrames;
   const size_t valid_tot = (num_chunks - 1) * kChunkTokens + post_cnn_length(rem_frames);
   const size_t t_a = std::min(valid_tot, size_t{2048});
   out_ta = t_a;
+
+  // Exclude the final frame from stable-window eligibility because frame (t_frames - 1) can touch
+  // the right-edge reflect padding of the current PCM length.
+  const size_t stable_frames = (t_frames > 0) ? (t_frames - 1) : 0;
+  const size_t stable_full_chunks = stable_frames / kChunkFrames;
+  const size_t max_complete_win_toks =
+      bidirectional_104
+          ? std::min((stable_frames / kBidirWindowFrames) * kBidirWindowTokens,
+                     (t_a / kBidirWindowTokens) * kBidirWindowTokens)
+          : 0;
 
   const size_t c_out = w.conv3_w.shape[0];
   const size_t h_out_expected = (((n_mels - 1) / 2 + 1 - 1) / 2 + 1 - 1) / 2 + 1;
@@ -3342,212 +3538,318 @@ void run_audio_encoder(
   };
   const double t_enc0 = prof ? now_ms() : 0.0;
 
-  // Reuse previously computed completed 100-frame Conv2D chunks when Mel normalization matches.
-  // Move cached_conv_flat into flat_all (instead of holding two 4 MB buffers simultaneously!).
-  const bool low_mem = (cache_sess != nullptr && cache_sess->low_memory);
-  MmapBuf<float> flat_all;
-  size_t start_chunk = 0;
-  size_t out_tok_cursor = 0;
-  if (cache_sess && cache_sess->cached_conv_chunks > 0 &&
-      std::fabs(mel_max_log - cache_sess->cached_mel_max_log) <= cache_max_log_tol) {
-    const size_t full_chunks_now = t_frames / kChunkFrames;
-    start_chunk = std::min(cache_sess->cached_conv_chunks, full_chunks_now);
-    const size_t reuse_toks = std::min(start_chunk * kChunkTokens, t_a);
-    if (reuse_toks > 0 && cache_sess->cached_conv_flat.size() >= reuse_toks * flat_dim) {
-      flat_all = std::move(cache_sess->cached_conv_flat);
-      flat_all.resize(t_a * flat_dim);
-      if (t_a > reuse_toks) {
-        std::memset(flat_all.data() + reuse_toks * flat_dim, 0, (t_a - reuse_toks) * flat_dim * sizeof(float));
+  // 1. Check completed 104-token (8.0s) encoder window cache when bidirectional_104 is enabled.
+  size_t reused_enc_toks = 0;
+  if (cache_sess) {
+    const bool enc_cache_ok =
+        bidirectional_104 &&
+        cache_sess->cached_enc_toks > 0 &&
+        (cache_sess->cached_enc_toks % kBidirWindowTokens == 0) &&
+        std::fabs(mel_max_log - cache_sess->cached_enc_mel_max_log_min) <= cache_max_log_tol &&
+        std::fabs(mel_max_log - cache_sess->cached_enc_mel_max_log_max) <= cache_max_log_tol;
+    if (enc_cache_ok && max_complete_win_toks > 0) {
+      const size_t cand = std::min(cache_sess->cached_enc_toks, max_complete_win_toks);
+      if (cand > 0 && cache_sess->cached_enc_embeds.size() >= cand * dd) {
+        reused_enc_toks = cand;
+      } else {
+        cache_sess->cached_enc_embeds.release();
+        cache_sess->cached_enc_toks = 0;
+        cache_sess->cached_enc_mel_max_log_min = -1e30f;
+        cache_sess->cached_enc_mel_max_log_max = -1e30f;
       }
-      out_tok_cursor = reuse_toks;
-    } else {
-      start_chunk = 0;
-      cache_sess->cached_conv_flat.release();
-      cache_sess->cached_conv_chunks = 0;
-    }
-  } else if (cache_sess) {
-    cache_sess->cached_conv_flat.release();
-    cache_sess->cached_conv_chunks = 0;
-  }
-  if (flat_all.empty()) {
-    flat_all.assign_zero(t_a * flat_dim);
-  }
-
-  if (start_chunk < num_chunks && out_tok_cursor < t_a) {
-    std::vector<float> mel_chunk(n_mels * kChunkFrames, 0.0f);
-    MmapBuf<float> c1, c2, c3;
-    const size_t rem_chunks = num_chunks - start_chunk;
-    // Pre-quantize conv2 & conv3 INT8 filter banks ONCE when >=2 chunks need computing AND not in low_memory mode.
-    // In low_memory (iOS Jetsam) or 1-chunk streaming mode, quantize & free each layer sequentially to save ~8 MB peak!
-    Conv2dQ8Weight w2_q8, w3_q8;
-#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
-    if (cpu_has_dotprod() && rem_chunks >= 2 && !low_mem) {
-      if (w.conv1_w.shape[0] >= 64) w2_q8.prepare(w.conv2_w, w.conv1_w.shape[0], pool);
-      if (w.conv2_w.shape[0] >= 64) w3_q8.prepare(w.conv3_w, w.conv2_w.shape[0], pool);
-    }
-#endif
-    for (size_t ci = start_chunk; ci < num_chunks && out_tok_cursor < t_a; ++ci) {
-      const size_t f_start = ci * kChunkFrames;
-      const size_t f_valid = std::min(kChunkFrames, t_frames - f_start);
-      // Trim trailing pure-zero frames on partial tail chunks while keeping exact Conv2D receptive field!
-      // 3x stride-2 pad-1 convs need at most +8 frames of right zero-padding past f_valid for bit-exact output.
-      const size_t w_eff = (f_valid >= kChunkFrames) ? kChunkFrames : std::min(kChunkFrames, ((f_valid + 15) / 8) * 8);
-      std::fill(mel_chunk.begin(), mel_chunk.begin() + n_mels * w_eff, 0.0f);
-      for (size_t mb = 0; mb < n_mels; ++mb) {
-        std::memcpy(
-            mel_chunk.data() + mb * w_eff,
-            mel_ft.data() + mb * t_frames + f_start,
-            f_valid * sizeof(float));
-      }
-      size_t h1, w1, h2, w2, h3, w3;
-      conv2d_3x3_s2_p1_gelu(mel_chunk.data(), 1, n_mels, w_eff, w.conv1_w, w.conv1_b, c1, h1, w1, pool);
-      conv2d_3x3_s2_p1_gelu(
-          c1.data(), w.conv1_w.shape[0], h1, w1, w.conv2_w, w.conv2_b, c2, h2, w2, pool,
-          w2_q8.ready() ? &w2_q8 : nullptr);
-      if (low_mem || rem_chunks == 1) c1.release(); // Free 6.1 MB before conv3 allocates its INT8 filter bank!
-      conv2d_3x3_s2_p1_gelu(
-          c2.data(), w.conv2_w.shape[0], h2, w2, w.conv3_w, w.conv3_b, c3, h3, w3, pool,
-          w3_q8.ready() ? &w3_q8 : nullptr);
-      if (low_mem || rem_chunks == 1) c2.release();
-
-      const size_t keep_toks = std::min(post_cnn_length(f_valid), std::min(w3, t_a - out_tok_cursor));
-      for (size_t t = 0; t < keep_toks; ++t) {
-        float* dst = flat_all.data() + (out_tok_cursor + t) * flat_dim;
-        for (size_t c = 0; c < c_out; ++c) {
-          for (size_t f = 0; f < h3; ++f) {
-            dst[c * h3 + f] = c3[(c * h3 + f) * w3 + t];
-          }
-        }
-      }
-      out_tok_cursor += keep_toks;
-    }
-    w2_q8.release();
-    w3_q8.release();
-    c1.release();
-    c2.release();
-    c3.release();
-  }
-
-  // Update incremental Conv2D cache during streaming previews too (even when bidirectional_104=true!)
-  // so subsequent streaming previews & finish() skip all already-computed 1.0s Conv2D chunks!
-  if (cache_sess && (cache_max_log_tol > 1e-4f || !bidirectional_104)) {
-    const size_t full_chunks_now = t_frames / kChunkFrames;
-    const size_t full_toks = std::min(full_chunks_now * kChunkTokens, t_a);
-    if (full_chunks_now > 0 && full_toks > 0) {
-      cache_sess->cached_conv_flat.resize(full_toks * flat_dim);
-      std::memcpy(cache_sess->cached_conv_flat.data(), flat_all.data(), full_toks * flat_dim * sizeof(float));
-      cache_sess->cached_conv_chunks = full_chunks_now;
-      cache_sess->cached_mel_max_log = mel_max_log;
+    } else if (!enc_cache_ok && cache_sess->cached_enc_toks > 0) {
+      cache_sess->cached_enc_embeds.release();
+      cache_sess->cached_enc_toks = 0;
+      cache_sess->cached_enc_mel_max_log_min = -1e30f;
+      cache_sess->cached_enc_mel_max_log_max = -1e30f;
     }
   }
-  const double t_conv1 = prof ? now_ms() : 0.0;
 
-  MmapBuf<float> x;
-  x.assign_zero(t_a * ed);
-  linear_batch(w.subsampler_out_w, nullptr, flat_all.data(), x.data(), t_a, pool, hadamard_q4);
-  flat_all.release();
-  for (size_t t = 0; t < t_a; ++t) {
-    const float* pe = m.enc_pos_emb.data() + (t % kChunkTokens) * ed;
-    for (size_t d = 0; d < ed; ++d) x[t * ed + d] += pe[d];
-  }
-
-  // Block-Causal AuT Transformer layers (batched across all t_a frames -> 1 weight read/layer!).
-  const size_t chunk_sz = std::max<size_t>(1, m.hdr.chunk_tokens);
-  const size_t lookahead = m.hdr.lookahead_tokens;
-  const size_t left_win = m.hdr.left_window_tokens;
-  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(e_hd));
-
-  MmapBuf<float> norm_buf(t_a * ed);
-  MmapBuf<float> q_all(t_a * ed);
-  MmapBuf<float> k_all(t_a * ed);
-  MmapBuf<float> v_all(t_a * ed);
-  MmapBuf<float> ctx_all(t_a * ed);
-  MmapBuf<float> proj_all(t_a * ed);
-  MmapBuf<float> ff_all(t_a * e_ff);
-
-  for (size_t li = 0; li < m.hdr.enc_layers; ++li) {
-    const auto& L = w.enc_layers[li];
-    for (size_t t = 0; t < t_a; ++t) {
-      layer_norm(x.data() + t * ed, L.ln1_w.f32(), L.ln1_b.f32(), norm_buf.data() + t * ed, ed);
-    }
-    linear_batch(L.q_w, &L.q_b, norm_buf.data(), q_all.data(), t_a, pool, hadamard_q4);
-    linear_batch(L.k_w, &L.k_b, norm_buf.data(), k_all.data(), t_a, pool, hadamard_q4);
-    linear_batch(L.v_w, &L.v_b, norm_buf.data(), v_all.data(), t_a, pool, hadamard_q4);
-
-    // Dual-mode multi-head attention parallel over query positions:
-    //   - bidirectional_104=true  (finish() on v4 FLAG_DUAL_WINDOW): exact Qwen3-ASR 104-token (8.0s) window
-    //   - bidirectional_104=false (stream_feed() or v3 models): block-causal streaming window
-    pool.parallel_for(t_a, [&](size_t t0, size_t t1) {
-      std::vector<float> scores(t_a);
-      for (size_t t = t0; t < t1; ++t) {
-        size_t left = 0;
-        size_t right = t_a;
-        if (bidirectional_104) {
-          const size_t wid = t / 104;
-          left = wid * 104;
-          right = std::min(t_a, (wid + 1) * 104);
-        } else {
-          const size_t cid = t / chunk_sz;
-          left = (cid * chunk_sz > left_win) ? (cid * chunk_sz - left_win) : 0;
-          right = std::min(t_a, (cid + 1) * chunk_sz + lookahead);
-        }
-        for (size_t h = 0; h < e_heads; ++h) {
-          const float* qh = q_all.data() + t * ed + h * e_hd;
-          float max_s = -1e30f;
-          for (size_t j = left; j < right; ++j) {
-            const float* kh = k_all.data() + j * ed + h * e_hd;
-            float s = dot_f32(qh, kh, e_hd) * attn_scale;
-            scores[j] = s;
-            if (s > max_s) max_s = s;
-          }
-          float sum_e = 0.0f;
-          for (size_t j = left; j < right; ++j) {
-            scores[j] = std::exp(scores[j] - max_s);
-            sum_e += scores[j];
-          }
-          const float inv_e = 1.0f / std::max(sum_e, 1e-12f);
-          float* out_h = ctx_all.data() + t * ed + h * e_hd;
-          std::memset(out_h, 0, e_hd * sizeof(float));
-          for (size_t j = left; j < right; ++j) {
-            const float p = scores[j] * inv_e;
-            const float* vh = v_all.data() + j * ed + h * e_hd;
-            for (size_t d = 0; d < e_hd; ++d) out_h[d] += p * vh[d];
-          }
-        }
-      }
-    });
-
-    linear_batch(L.o_w, &L.o_b, ctx_all.data(), proj_all.data(), t_a, pool, hadamard_q4);
-    for (size_t i = 0; i < t_a * ed; ++i) x[i] += proj_all[i];
-
-    for (size_t t = 0; t < t_a; ++t) {
-      layer_norm(x.data() + t * ed, L.ln2_w.f32(), L.ln2_b.f32(), norm_buf.data() + t * ed, ed);
-    }
-    linear_batch(L.fc1_w, &L.fc1_b, norm_buf.data(), ff_all.data(), t_a, pool, hadamard_q4);
-    for (size_t i = 0; i < t_a * e_ff; ++i) ff_all[i] = gelu_exact(ff_all[i]);
-    linear_batch(L.fc2_w, &L.fc2_b, ff_all.data(), proj_all.data(), t_a, pool, hadamard_q4);
-    for (size_t i = 0; i < t_a * ed; ++i) x[i] += proj_all[i];
-  }
-
-  // Release transformer scratch before final projection & Aux-CTC.
-  q_all.release();
-  k_all.release();
-  v_all.release();
-  ctx_all.release();
-  ff_all.release();
-
-  // ln_post -> batched proj1 + GELU -> batched proj2 -> audio_embeds [t_a * dec_dim]
+  const size_t enc_start_chunk = reused_enc_toks / kChunkTokens;
+  const size_t tail_ta = t_a - reused_enc_toks;
   out_audio_embeds.resize(t_a * dd);
-  for (size_t t = 0; t < t_a; ++t) {
-    layer_norm(x.data() + t * ed, w.enc_ln_post_w.f32(), w.enc_ln_post_b.f32(), norm_buf.data() + t * ed, ed);
+  if (reused_enc_toks > 0) {
+    std::memcpy(
+        out_audio_embeds.data(),
+        cache_sess->cached_enc_embeds.data(),
+        reused_enc_toks * dd * sizeof(float));
   }
-  x.release();
-  linear_batch(w.proj1_w, &w.proj1_b, norm_buf.data(), proj_all.data(), t_a, pool);
-  norm_buf.release();
-  for (size_t i = 0; i < t_a * ed; ++i) proj_all[i] = gelu_exact(proj_all[i]);
-  linear_batch(w.proj2_w, &w.proj2_b, proj_all.data(), out_audio_embeds.data(), t_a, pool);
-  proj_all.release();
-  const double t_tr1 = prof ? now_ms() : 0.0;
+
+  size_t reused_conv_chunks = 0;
+  double t_conv1 = t_enc0;
+  double t_tr1 = t_enc0;
+
+  if (tail_ta > 0) {
+    // 2. Reuse previously computed completed 100-frame Conv2D chunks within the active tail window.
+    // Move cached_conv_flat into flat_all (instead of holding two buffers simultaneously!).
+    const bool low_mem = (cache_sess != nullptr && cache_sess->low_memory);
+    MmapBuf<float> flat_all;
+    size_t start_chunk = enc_start_chunk;
+    size_t out_tok_cursor = 0;
+    if (cache_sess && cache_sess->cached_conv_chunks > 0 &&
+        cache_sess->cached_conv_base_chunk == enc_start_chunk &&
+        std::fabs(mel_max_log - cache_sess->cached_mel_max_log) <= cache_max_log_tol &&
+        std::fabs(mel_max_log - cache_sess->cached_mel_max_log_max) <= cache_max_log_tol &&
+        stable_full_chunks > enc_start_chunk) {
+      const size_t avail_chunks = stable_full_chunks - enc_start_chunk;
+      const size_t reuse_chunks = std::min(cache_sess->cached_conv_chunks, avail_chunks);
+      const size_t reuse_toks = std::min(reuse_chunks * kChunkTokens, tail_ta);
+      if (reuse_toks > 0 && cache_sess->cached_conv_flat.size() >= reuse_toks * flat_dim) {
+        flat_all = std::move(cache_sess->cached_conv_flat);
+        flat_all.resize(tail_ta * flat_dim);
+        if (tail_ta > reuse_toks) {
+          std::memset(flat_all.data() + reuse_toks * flat_dim, 0, (tail_ta - reuse_toks) * flat_dim * sizeof(float));
+        }
+        start_chunk = enc_start_chunk + reuse_chunks;
+        reused_conv_chunks = reuse_chunks;
+        out_tok_cursor = reuse_toks;
+      } else {
+        cache_sess->cached_conv_flat.release();
+        cache_sess->cached_conv_base_chunk = enc_start_chunk;
+        cache_sess->cached_conv_chunks = 0;
+        cache_sess->cached_mel_max_log = -1e30f;
+        cache_sess->cached_mel_max_log_max = -1e30f;
+      }
+    } else if (cache_sess) {
+      cache_sess->cached_conv_flat.release();
+      cache_sess->cached_conv_base_chunk = enc_start_chunk;
+      cache_sess->cached_conv_chunks = 0;
+      cache_sess->cached_mel_max_log = -1e30f;
+      cache_sess->cached_mel_max_log_max = -1e30f;
+    }
+    if (flat_all.empty()) {
+      flat_all.assign_zero(tail_ta * flat_dim);
+    }
+
+    if (start_chunk < num_chunks && out_tok_cursor < tail_ta) {
+      std::vector<float> mel_chunk(n_mels * kChunkFrames, 0.0f);
+      MmapBuf<float> c1, c2, c3;
+      const size_t rem_chunks = num_chunks - start_chunk;
+      // Pre-quantize conv2 & conv3 INT8 filter banks ONCE when >=2 chunks need computing AND not in low_memory mode.
+      // In low_memory (iOS Jetsam) or 1-chunk streaming mode, quantize & free each layer sequentially to save ~8 MB peak!
+      Conv2dQ8Weight w2_q8, w3_q8;
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYASR_RUNTIME_DOTPROD))
+      if (cpu_has_dotprod() && rem_chunks >= 2 && !low_mem) {
+        if (w.conv1_w.shape[0] >= 64) w2_q8.prepare(w.conv2_w, w.conv1_w.shape[0], pool);
+        if (w.conv2_w.shape[0] >= 64) w3_q8.prepare(w.conv3_w, w.conv2_w.shape[0], pool);
+      }
+#endif
+      for (size_t ci = start_chunk; ci < num_chunks && out_tok_cursor < tail_ta; ++ci) {
+        const size_t f_start = ci * kChunkFrames;
+        const size_t f_valid = std::min(kChunkFrames, t_frames - f_start);
+        // Trim trailing pure-zero frames on partial tail chunks while keeping exact Conv2D receptive field!
+        // 3x stride-2 pad-1 convs need at most +8 frames of right zero-padding past f_valid for bit-exact output.
+        const size_t w_eff = (f_valid >= kChunkFrames) ? kChunkFrames : std::min(kChunkFrames, ((f_valid + 15) / 8) * 8);
+        std::fill(mel_chunk.begin(), mel_chunk.begin() + n_mels * w_eff, 0.0f);
+        for (size_t mb = 0; mb < n_mels; ++mb) {
+          std::memcpy(
+              mel_chunk.data() + mb * w_eff,
+              mel_ft.data() + mb * t_frames + f_start,
+              f_valid * sizeof(float));
+        }
+        size_t h1, w1, h2, w2, h3, w3;
+        conv2d_3x3_s2_p1_gelu(mel_chunk.data(), 1, n_mels, w_eff, w.conv1_w, w.conv1_b, c1, h1, w1, pool);
+        conv2d_3x3_s2_p1_gelu(
+            c1.data(), w.conv1_w.shape[0], h1, w1, w.conv2_w, w.conv2_b, c2, h2, w2, pool,
+            w2_q8.ready() ? &w2_q8 : nullptr);
+        if (low_mem || rem_chunks == 1) c1.release(); // Free 6.1 MB before conv3 allocates its INT8 filter bank!
+        conv2d_3x3_s2_p1_gelu(
+            c2.data(), w.conv2_w.shape[0], h2, w2, w.conv3_w, w.conv3_b, c3, h3, w3, pool,
+            w3_q8.ready() ? &w3_q8 : nullptr);
+        if (low_mem || rem_chunks == 1) c2.release();
+
+        const size_t keep_toks = std::min(post_cnn_length(f_valid), std::min(w3, tail_ta - out_tok_cursor));
+        for (size_t t = 0; t < keep_toks; ++t) {
+          float* dst = flat_all.data() + (out_tok_cursor + t) * flat_dim;
+          for (size_t c = 0; c < c_out; ++c) {
+            for (size_t f = 0; f < h3; ++f) {
+              dst[c * h3 + f] = c3[(c * h3 + f) * w3 + t];
+            }
+          }
+        }
+        out_tok_cursor += keep_toks;
+      }
+      w2_q8.release();
+      w3_q8.release();
+      c1.release();
+      c2.release();
+      c3.release();
+    }
+
+    // Update incremental Conv2D cache for completed 100-frame chunks strictly AFTER any completed
+    // 104-token encoder windows (bounds Conv2D cache to at most 7 chunks in bidirectional_104 mode!).
+    if (cache_sess && (cache_max_log_tol > 1e-4f || !bidirectional_104)) {
+      const size_t next_conv_base = bidirectional_104 ? (max_complete_win_toks / kChunkTokens) : 0;
+      if (stable_full_chunks > next_conv_base && next_conv_base >= enc_start_chunk) {
+        const size_t keep_chunks = stable_full_chunks - next_conv_base;
+        const size_t src_tok_off = (next_conv_base - enc_start_chunk) * kChunkTokens;
+        const size_t keep_toks = (src_tok_off < tail_ta) ? std::min(keep_chunks * kChunkTokens, tail_ta - src_tok_off) : 0;
+        if (keep_toks > 0) {
+          cache_sess->cached_conv_flat.resize(keep_toks * flat_dim);
+          std::memcpy(
+              cache_sess->cached_conv_flat.data(),
+              flat_all.data() + src_tok_off * flat_dim,
+              keep_toks * flat_dim * sizeof(float));
+          if (reused_conv_chunks > 0 && next_conv_base == enc_start_chunk) {
+            cache_sess->cached_mel_max_log = std::min(cache_sess->cached_mel_max_log, mel_max_log);
+            cache_sess->cached_mel_max_log_max = std::max(cache_sess->cached_mel_max_log_max, mel_max_log);
+          } else {
+            cache_sess->cached_mel_max_log = mel_max_log;
+            cache_sess->cached_mel_max_log_max = mel_max_log;
+          }
+          cache_sess->cached_conv_base_chunk = next_conv_base;
+          cache_sess->cached_conv_chunks = keep_chunks;
+        } else {
+          cache_sess->cached_conv_flat.release();
+          cache_sess->cached_conv_base_chunk = next_conv_base;
+          cache_sess->cached_conv_chunks = 0;
+          cache_sess->cached_mel_max_log = -1e30f;
+          cache_sess->cached_mel_max_log_max = -1e30f;
+        }
+      } else {
+        cache_sess->cached_conv_flat.release();
+        cache_sess->cached_conv_base_chunk = next_conv_base;
+        cache_sess->cached_conv_chunks = 0;
+        cache_sess->cached_mel_max_log = -1e30f;
+        cache_sess->cached_mel_max_log_max = -1e30f;
+      }
+    }
+    t_conv1 = prof ? now_ms() : 0.0;
+
+    // 3. subsampler_out + positional embedding for tail_ta tokens only.
+    MmapBuf<float> x;
+    x.assign_zero(tail_ta * ed);
+    linear_batch(w.subsampler_out_w, nullptr, flat_all.data(), x.data(), tail_ta, pool, hadamard_q4);
+    flat_all.release();
+    for (size_t t = 0; t < tail_ta; ++t) {
+      const float* pe = m.enc_pos_emb.data() + ((reused_enc_toks + t) % kChunkTokens) * ed;
+      for (size_t d = 0; d < ed; ++d) x[t * ed + d] += pe[d];
+    }
+
+    // 4. AuT Transformer layers for tail_ta tokens only.
+    const size_t chunk_sz = std::max<size_t>(1, m.hdr.chunk_tokens);
+    const size_t lookahead = m.hdr.lookahead_tokens;
+    const size_t left_win = m.hdr.left_window_tokens;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(e_hd));
+
+    MmapBuf<float> norm_buf(tail_ta * ed);
+    MmapBuf<float> q_all(tail_ta * ed);
+    MmapBuf<float> k_all(tail_ta * ed);
+    MmapBuf<float> v_all(tail_ta * ed);
+    MmapBuf<float> ctx_all(tail_ta * ed);
+    MmapBuf<float> proj_all(tail_ta * ed);
+    MmapBuf<float> ff_all(tail_ta * e_ff);
+
+    for (size_t li = 0; li < m.hdr.enc_layers; ++li) {
+      const auto& L = w.enc_layers[li];
+      for (size_t t = 0; t < tail_ta; ++t) {
+        layer_norm(x.data() + t * ed, L.ln1_w.f32(), L.ln1_b.f32(), norm_buf.data() + t * ed, ed);
+      }
+      linear_batch(L.q_w, &L.q_b, norm_buf.data(), q_all.data(), tail_ta, pool, hadamard_q4);
+      linear_batch(L.k_w, &L.k_b, norm_buf.data(), k_all.data(), tail_ta, pool, hadamard_q4);
+      linear_batch(L.v_w, &L.v_b, norm_buf.data(), v_all.data(), tail_ta, pool, hadamard_q4);
+
+      // Dual-mode multi-head attention parallel over query positions:
+      //   - bidirectional_104=true  (v4 FLAG_DUAL_WINDOW): exact Qwen3-ASR 104-token (8.0s) window
+      //   - bidirectional_104=false (v3 models): block-causal streaming window (reused_enc_toks == 0)
+      pool.parallel_for(tail_ta, [&](size_t t0, size_t t1) {
+        std::vector<float> scores(tail_ta);
+        for (size_t t = t0; t < t1; ++t) {
+          size_t left = 0;
+          size_t right = tail_ta;
+          if (bidirectional_104) {
+            const size_t wid = t / kBidirWindowTokens;
+            left = wid * kBidirWindowTokens;
+            right = std::min(tail_ta, (wid + 1) * kBidirWindowTokens);
+          } else {
+            const size_t cid = t / chunk_sz;
+            left = (cid * chunk_sz > left_win) ? (cid * chunk_sz - left_win) : 0;
+            right = std::min(tail_ta, (cid + 1) * chunk_sz + lookahead);
+          }
+          for (size_t h = 0; h < e_heads; ++h) {
+            const float* qh = q_all.data() + t * ed + h * e_hd;
+            float max_s = -1e30f;
+            for (size_t j = left; j < right; ++j) {
+              const float* kh = k_all.data() + j * ed + h * e_hd;
+              float s = dot_f32(qh, kh, e_hd) * attn_scale;
+              scores[j] = s;
+              if (s > max_s) max_s = s;
+            }
+            float sum_e = 0.0f;
+            for (size_t j = left; j < right; ++j) {
+              scores[j] = std::exp(scores[j] - max_s);
+              sum_e += scores[j];
+            }
+            const float inv_e = 1.0f / std::max(sum_e, 1e-12f);
+            float* out_h = ctx_all.data() + t * ed + h * e_hd;
+            std::memset(out_h, 0, e_hd * sizeof(float));
+            for (size_t j = left; j < right; ++j) {
+              const float p = scores[j] * inv_e;
+              const float* vh = v_all.data() + j * ed + h * e_hd;
+              for (size_t d = 0; d < e_hd; ++d) out_h[d] += p * vh[d];
+            }
+          }
+        }
+      });
+
+      linear_batch(L.o_w, &L.o_b, ctx_all.data(), proj_all.data(), tail_ta, pool, hadamard_q4);
+      for (size_t i = 0; i < tail_ta * ed; ++i) x[i] += proj_all[i];
+
+      for (size_t t = 0; t < tail_ta; ++t) {
+        layer_norm(x.data() + t * ed, L.ln2_w.f32(), L.ln2_b.f32(), norm_buf.data() + t * ed, ed);
+      }
+      linear_batch(L.fc1_w, &L.fc1_b, norm_buf.data(), ff_all.data(), tail_ta, pool, hadamard_q4);
+      for (size_t i = 0; i < tail_ta * e_ff; ++i) ff_all[i] = gelu_exact(ff_all[i]);
+      linear_batch(L.fc2_w, &L.fc2_b, ff_all.data(), proj_all.data(), tail_ta, pool, hadamard_q4);
+      for (size_t i = 0; i < tail_ta * ed; ++i) x[i] += proj_all[i];
+    }
+
+    // Release transformer scratch before final projection & Aux-CTC.
+    q_all.release();
+    k_all.release();
+    v_all.release();
+    ctx_all.release();
+    ff_all.release();
+
+    // 5. ln_post -> batched proj1 + GELU -> batched proj2 -> audio_embeds [reused_enc_toks .. t_a)
+    for (size_t t = 0; t < tail_ta; ++t) {
+      layer_norm(x.data() + t * ed, w.enc_ln_post_w.f32(), w.enc_ln_post_b.f32(), norm_buf.data() + t * ed, ed);
+    }
+    x.release();
+    linear_batch(w.proj1_w, &w.proj1_b, norm_buf.data(), proj_all.data(), tail_ta, pool);
+    norm_buf.release();
+    for (size_t i = 0; i < tail_ta * ed; ++i) proj_all[i] = gelu_exact(proj_all[i]);
+    linear_batch(w.proj2_w, &w.proj2_b, proj_all.data(), out_audio_embeds.data() + reused_enc_toks * dd, tail_ta, pool);
+    proj_all.release();
+    t_tr1 = prof ? now_ms() : 0.0;
+
+    // 6. Save newly completed 104-token windows into cached_enc_embeds for future previews & finish().
+    if (bidirectional_104 && cache_sess && max_complete_win_toks > reused_enc_toks) {
+      cache_sess->cached_enc_embeds.resize(max_complete_win_toks * dd);
+      std::memcpy(
+          cache_sess->cached_enc_embeds.data() + reused_enc_toks * dd,
+          out_audio_embeds.data() + reused_enc_toks * dd,
+          (max_complete_win_toks - reused_enc_toks) * dd * sizeof(float));
+      if (reused_enc_toks > 0) {
+        cache_sess->cached_enc_mel_max_log_min = std::min(cache_sess->cached_enc_mel_max_log_min, mel_max_log);
+        cache_sess->cached_enc_mel_max_log_max = std::max(cache_sess->cached_enc_mel_max_log_max, mel_max_log);
+      } else {
+        cache_sess->cached_enc_mel_max_log_min = mel_max_log;
+        cache_sess->cached_enc_mel_max_log_max = mel_max_log;
+      }
+      cache_sess->cached_enc_toks = max_complete_win_toks;
+    }
+  } else {
+    t_conv1 = prof ? now_ms() : 0.0;
+    t_tr1 = t_conv1;
+  }
+
+  if (out_reused_enc_toks) *out_reused_enc_toks = reused_enc_toks;
+  if (bidirectional_104 && cache_sess && cache_sess->cached_enc_toks > 0) {
+    if (out_stable_enc_toks) *out_stable_enc_toks = std::min(cache_sess->cached_enc_toks, max_complete_win_toks);
+    if (out_stable_mel_min) *out_stable_mel_min = cache_sess->cached_enc_mel_max_log_min;
+    if (out_stable_mel_max) *out_stable_mel_max = cache_sess->cached_enc_mel_max_log_max;
+  }
 
   if (out_ctc_tokens) {
     out_ctc_tokens->clear();
@@ -3574,10 +3876,11 @@ void run_audio_encoder(
     const double t_ctc1 = now_ms();
     std::fprintf(
         stderr,
-        "[prof enc t_a=%zu reused=%zu/%zu] conv2d=%.1fms trans+proj=%.1fms ctc=%.1fms\n",
+        "[prof enc t_a=%zu reused_conv=%zu/%zu reused_win=%zu] conv2d=%.1fms trans+proj=%.1fms ctc=%.1fms\n",
         t_a,
-        start_chunk,
+        enc_start_chunk + reused_conv_chunks,
         num_chunks,
+        reused_enc_toks,
         t_conv1 - t_enc0,
         t_tr1 - t_conv1,
         t_ctc1 - t_tr1);
@@ -4470,7 +4773,10 @@ void build_aligned_token_confs(
 
 std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false, bool from_pause = false) {
   const auto& m = *s.model;
-  if (!m.weights.complete || s.pcm_utterance.empty()) return "";
+  if (!m.weights.complete || s.pcm_utterance.empty()) {
+    if (!is_preview) release_incremental_feature_caches(s);
+    return "";
+  }
 
   // Zero-ms cache hit: ONLY reuse a completed SPEECH_END pause decode when NO meaningful new
   // audio has arrived since (prevents returning truncated mid-sentence previews on fast speech!).
@@ -4482,15 +4788,9 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
       s.last_decoded_context == s.context) {
     const std::string& cached = (s.mode == SYASR_MODE_VERBATIM) ? s.last_verbatim : s.last_smooth;
     if (!cached.empty()) {
+      release_incremental_feature_caches(s);
       if (s.low_memory) {
-        s.cached_conv_flat.release();
-        s.cached_conv_chunks = 0;
-        s.kv_f16.release();
-        s.kv_q8.release();
-        s.kv_sc.release();
-        s.kv_capacity = 0;
-        s.kv_len = 0;
-        s.has_prefilled_audio = false;
+        release_kv_buffers(s);
         purge_platform_memory();
       }
       return cached;
@@ -4516,25 +4816,36 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
       (s.last_speech_sample_pos > 0 && s.pcm_utterance.size() > s.last_speech_sample_pos + trail_gate)
           ? (s.last_speech_sample_pos + trail_keep)
           : s.pcm_utterance.size();
-  m.mel->extract_utterance(s.pcm_utterance, mel_ft, t_frames, *s.pool, &mel_max_log, trimmed_pcm_n);
+  m.mel->extract_utterance(s.pcm_utterance, mel_ft, t_frames, *s.pool, &mel_max_log, trimmed_pcm_n, &s.mel_cache);
+  if (!is_preview) {
+    // Release raw Mel cache immediately after final Mel extraction (saves ~1.5 MB before encoder!).
+    s.mel_cache.release();
+  }
   const double t1 = prof ? now_ms() : 0.0;
-  if (t_frames < 4) return "";
+  if (t_frames < 4) {
+    if (!is_preview) release_incremental_feature_caches(s);
+    return "";
+  }
 
   MmapBuf<float> audio_embeds;
   size_t t_a = 0;
+  size_t reused_enc_toks = 0;
+  size_t stable_enc_toks = 0;
+  float stable_mel_min = -1e30f;
+  float stable_mel_max = -1e30f;
   s.last_ctc_draft.clear();
   const bool use_bidir_104 = (m.hdr.flags & kFlagDualWindow) != 0;
+  const float cache_tol = is_preview ? 0.02f : 1e-5f;
   // During preview, keep Aux-CTC skipped when we already have a real decoder prefix (saves ~15-30 ms!).
   std::vector<int32_t>* ctc_out = (is_preview && s.last_preview_ids.size() > 1) ? nullptr : &s.last_ctc_draft;
   run_audio_encoder(
       m, mel_ft, t_frames, *s.pool, audio_embeds, t_a, ctc_out,
-      use_bidir_104, &s, mel_max_log, /*cache_max_log_tol=*/is_preview ? 0.02f : 1e-5f);
+      use_bidir_104, &s, mel_max_log, cache_tol,
+      &reused_enc_toks, &stable_enc_toks, &stable_mel_min, &stable_mel_max);
   mel_ft.release();
   if (!is_preview) {
-    // Release incremental Conv2D cache once final audio_embeds are computed (saves ~4 MB before decoder!).
-    s.cached_conv_flat.release();
-    s.cached_conv_chunks = 0;
-    s.cached_mel_max_log = -1e30f;
+    // Release all incremental Mel/Conv2D/encoder window caches once final audio_embeds are computed.
+    release_incremental_feature_caches(s);
     if (s.low_memory && m.mapped != MAP_FAILED && m.mapped != nullptr) {
       madvise(m.mapped, m.file_size, MADV_DONTNEED);
       purge_platform_memory();
@@ -4553,36 +4864,79 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
   }
   prefix.push_back(kTokAudioStart);
 
-  // Concatenate prefix + audio_embeds + <audio_end> into ONE batched prefill pass!
+  // Concatenate prefix + audio_embeds + <audio_end>, reusing invariant causal decoder KV prefix!
   const size_t dd = m.hdr.dec_dim;
   const size_t max_audio = (syasr_model::kMaxSeq > prefix.size() + 33) ? (syasr_model::kMaxSeq - prefix.size() - 33) : 0;
   const size_t use_ta = std::min(t_a, max_audio);
   const size_t prefill_len = prefix.size() + use_ta + 1;
 
-  // Pre-size KV cache tightly to prefill + typical output (~48 tokens) to minimize peak Jetsam footprint!
-  s.kv_len = 0;
+  const bool want_q8 = s.low_memory;
+  const bool kv_buf_ready =
+      (s.kv_is_q8 == want_q8) &&
+      (want_q8 ? (!s.kv_q8.empty() && !s.kv_sc.empty()) : !s.kv_f16.empty());
+  size_t reuse_kv_len = 0;
+  if (kv_buf_ready &&
+      s.has_prefilled_audio &&
+      !s.cached_kv_prefix_ids.empty() &&
+      s.cached_kv_prefix_ids == prefix &&
+      s.kv_capacity >= prefix.size() &&
+      s.audio_end_kv_pos >= prefix.size()) {
+    reuse_kv_len = prefix.size();
+    if (reused_enc_toks > 0 &&
+        s.cached_kv_audio_toks > 0 &&
+        std::fabs(mel_max_log - s.cached_kv_mel_max_log_min) <= cache_tol &&
+        std::fabs(mel_max_log - s.cached_kv_mel_max_log_max) <= cache_tol) {
+      const size_t reuse_audio = std::min({reused_enc_toks, s.cached_kv_audio_toks, use_ta});
+      if (prefix.size() + reuse_audio <= s.kv_capacity &&
+          prefix.size() + reuse_audio <= s.audio_end_kv_pos) {
+        reuse_kv_len = prefix.size() + reuse_audio;
+      }
+    }
+  }
+
+  // Roll KV length back to the invariant cached prefix before capacity growth so ensure_kv_capacity
+  // preserves [0, reuse_kv_len) if reallocation is needed.
+  s.kv_len = reuse_kv_len;
   ensure_kv_capacity(s, prefill_len + 48);
 
-  MmapBuf<float> prefill_emb(prefill_len * dd);
-  for (size_t i = 0; i < prefix.size(); ++i) {
-    embed_lookup(m.weights.embed_tokens, prefix[i], prefill_emb.data() + i * dd);
+  const size_t tail_prefill_len = prefill_len - reuse_kv_len;
+  MmapBuf<float> prefill_emb(tail_prefill_len * dd);
+  size_t dst_idx = 0;
+  for (size_t i = reuse_kv_len; i < prefix.size(); ++i) {
+    embed_lookup(m.weights.embed_tokens, prefix[i], prefill_emb.data() + dst_idx * dd);
+    ++dst_idx;
   }
-  if (use_ta > 0) {
-    std::memcpy(prefill_emb.data() + prefix.size() * dd, audio_embeds.data(), use_ta * dd * sizeof(float));
+  const size_t audio_start = (reuse_kv_len > prefix.size()) ? (reuse_kv_len - prefix.size()) : 0;
+  if (use_ta > audio_start) {
+    const size_t n_audio = use_ta - audio_start;
+    std::memcpy(
+        prefill_emb.data() + dst_idx * dd,
+        audio_embeds.data() + audio_start * dd,
+        n_audio * dd * sizeof(float));
+    dst_idx += n_audio;
   }
   audio_embeds.release();
-  embed_lookup(m.weights.embed_tokens, kTokAudioEnd, prefill_emb.data() + (prefix.size() + use_ta) * dd);
+  embed_lookup(m.weights.embed_tokens, kTokAudioEnd, prefill_emb.data() + dst_idx * dd);
 
-  // Prefill in chunks of 32 (low-memory/iOS Jetsam) or 128 (desktop/Android max speed).
+  // Prefill only the active tail window + <audio_end> in chunks of 32 (low-memory/iOS) or 128.
   const size_t kPrefillChunk = s.low_memory ? 32 : 128;
-  for (size_t off = 0; off < prefill_len; off += kPrefillChunk) {
-    const size_t chunk = std::min(kPrefillChunk, prefill_len - off);
+  for (size_t off = 0; off < tail_prefill_len; off += kPrefillChunk) {
+    const size_t chunk = std::min(kPrefillChunk, tail_prefill_len - off);
     decoder_steps_batch(s, prefill_emb.data() + off * dd, chunk, nullptr);
   }
   prefill_emb.release();
 
   s.audio_end_kv_pos = s.kv_len;
   s.has_prefilled_audio = true;
+  s.cached_kv_prefix_ids = prefix;
+  s.cached_kv_audio_toks = std::min(use_ta, stable_enc_toks);
+  if (s.cached_kv_audio_toks > 0) {
+    s.cached_kv_mel_max_log_min = stable_mel_min;
+    s.cached_kv_mel_max_log_max = stable_mel_max;
+  } else {
+    s.cached_kv_mel_max_log_min = -1e30f;
+    s.cached_kv_mel_max_log_max = -1e30f;
+  }
   const double t3 = prof ? now_ms() : 0.0;
 
   std::vector<int32_t> gen_ids;
@@ -4599,11 +4953,13 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
     const double t4 = now_ms();
     std::fprintf(
         stderr,
-        "[prof %s] mel=%.1fms enc=%.1fms dec_prefill=%.1fms dec_gen=%.1fms total=%.1fms\n",
+        "[prof %s] mel=%.1fms enc=%.1fms dec_prefill=%.1fms (kv_reuse=%zu/%zu) dec_gen=%.1fms total=%.1fms\n",
         is_preview ? "prev" : "full",
         t1 - t0,
         t2 - t1,
         t3 - t2,
+        reuse_kv_len,
+        prefill_len,
         t4 - t3,
         t4 - t0);
   }
@@ -4618,13 +4974,8 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
       collect_sparse_nbest(s, gen_ids, gen_top3, emitted, max_toks);
     }
     if (!is_preview && s.low_memory) {
-      // Both <smooth> and <verbatim> strings are already cached! Release KV & PCM immediately!
-      s.kv_f16.release();
-      s.kv_q8.release();
-      s.kv_sc.release();
-      s.kv_capacity = 0;
-      s.kv_len = 0;
-      s.has_prefilled_audio = false;
+      // Both <smooth> and <verbatim> strings are already cached! Release KV immediately!
+      release_kv_buffers(s);
       purge_platform_memory();
     }
     return emitted;
@@ -4769,9 +5120,7 @@ int syasr_session_begin(syasr_session_t* session, const char* context_utf8, syas
   session->context = context_utf8 ? context_utf8 : "";
   session->pcm_utterance.clear();
   session->samples_since_draft = 0;
-  session->cached_conv_flat.release();
-  session->cached_conv_chunks = 0;
-  session->cached_mel_max_log = -1e30f;
+  release_incremental_feature_caches(*session);
   session->speech_active = false;
   session->had_speech = false;
   session->noise_floor_init = false;
@@ -4784,6 +5133,7 @@ int syasr_session_begin(syasr_session_t* session, const char* context_utf8, syas
   session->kv_len = 0;
   session->audio_end_kv_pos = 0;
   session->has_prefilled_audio = false;
+  invalidate_kv_prefix_cache(*session);
   session->last_smooth.clear();
   session->last_verbatim.clear();
   session->last_ctc_draft.clear();
@@ -4801,7 +5151,16 @@ int syasr_session_begin(syasr_session_t* session, const char* context_utf8, syas
 
 void syasr_session_set_context(syasr_session_t* session, const char* context_utf8) {
   if (!session) return;
-  session->context = context_utf8 ? context_utf8 : "";
+  const std::string next = context_utf8 ? context_utf8 : "";
+  if (next != session->context) {
+    session->context = next;
+    invalidate_kv_prefix_cache(*session);
+    session->kv_len = 0;
+    session->audio_end_kv_pos = 0;
+    session->has_prefilled_audio = false;
+    session->last_smooth.clear();
+    session->last_verbatim.clear();
+  }
 }
 
 void syasr_session_set_hotwords(syasr_session_t* session, const char* hotwords_csv_utf8) {
@@ -4936,8 +5295,11 @@ int syasr_session_feed_pcm(
                             : 0;
     if (drop > 0) {
       session->pcm_utterance.erase(session->pcm_utterance.begin(), session->pcm_utterance.begin() + static_cast<std::ptrdiff_t>(drop));
-      session->cached_conv_flat.release();
-      session->cached_conv_chunks = 0;
+      release_incremental_feature_caches(*session);
+      invalidate_kv_prefix_cache(*session);
+      session->kv_len = 0;
+      session->audio_end_kv_pos = 0;
+      session->has_prefilled_audio = false;
     }
   }
   const size_t avail = session->pcm_utterance.size() < kMaxUtteranceSamples
@@ -4988,14 +5350,9 @@ int syasr_session_feed_pcm(
     session->samples_since_draft = 0;
     std::string draft = run_full_utterance_decode(*session, /*is_preview=*/true, /*from_pause=*/want_pause_refresh);
     if (session->low_memory) {
-      // Keep cached transcripts, speculative prefix IDs, and Conv2D chunk cache,
-      // while returning temporary decoder KV pages to XNU immediately.
-      session->kv_f16.release();
-      session->kv_q8.release();
-      session->kv_sc.release();
-      session->kv_capacity = 0;
-      session->kv_len = 0;
-      session->has_prefilled_audio = false;
+      // Keep cached transcripts, speculative prefix IDs, and compact incremental Mel/Conv2D/encoder
+      // window caches while returning temporary decoder KV pages to the OS immediately.
+      release_kv_buffers(*session);
       purge_platform_memory();
     }
     if (!draft.empty()) {
@@ -5057,16 +5414,8 @@ void syasr_session_trim_memory(syasr_session_t* session) {
   if (!session) return;
   session->pcm_utterance.clear();
   session->pcm_utterance.shrink_to_fit();
-  session->cached_conv_flat.release();
-  session->cached_conv_chunks = 0;
-  session->cached_mel_max_log = -1e30f;
-  session->kv_f16.release();
-  session->kv_q8.release();
-  session->kv_sc.release();
-  session->kv_capacity = 0;
-  session->kv_len = 0;
-  session->audio_end_kv_pos = 0;
-  session->has_prefilled_audio = false;
+  release_incremental_feature_caches(*session);
+  release_kv_buffers(*session);
   session->last_smooth.clear();
   session->last_smooth.shrink_to_fit();
   session->last_verbatim.clear();
@@ -5097,13 +5446,9 @@ void syasr_session_set_low_memory(syasr_session_t* session, int enabled) {
   const bool want = (enabled != 0);
   if (session->low_memory != want) {
     session->low_memory = want;
-    // Drop existing KV allocation so next utterance/step allocates in the requested KV format.
-    session->kv_f16.release();
-    session->kv_q8.release();
-    session->kv_sc.release();
-    session->kv_capacity = 0;
-    session->kv_len = 0;
-    session->has_prefilled_audio = false;
+    // Drop existing incremental & KV allocations so next utterance/step starts cleanly in the requested format.
+    release_incremental_feature_caches(*session);
+    release_kv_buffers(*session);
     purge_platform_memory();
   }
 }

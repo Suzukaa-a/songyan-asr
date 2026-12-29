@@ -2,7 +2,9 @@
 #include "songyan_asr.h"
 #include "../src/english_numerals.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -274,9 +276,480 @@ static bool check_ending() {
   return ok;
 }
 
+namespace {
+
+// Self-contained synthetic .syasr v1 model generator (with kFlagDualWindow enabled) so ctest
+// exercises full streaming Mel + 104-token encoder window + causal decoder KV prefix caching
+// without requiring external model weights.
+bool write_synthetic_syasr(const std::filesystem::path& out_path) {
+  constexpr uint32_t kFlagDualWindow = 1u << 5;
+  constexpr uint32_t n_mels = 128;
+  constexpr uint32_t conv_ch = 16;
+  constexpr uint32_t enc_layers = 2;
+  constexpr uint32_t enc_dim = 64;
+  constexpr uint32_t enc_heads = 4;
+  constexpr uint32_t enc_ffn = 128;
+  constexpr uint32_t dec_layers = 2;
+  constexpr uint32_t dec_dim = 64;
+  constexpr uint32_t dec_heads = 4;
+  constexpr uint32_t dec_kv_heads = 2;
+  constexpr uint32_t dec_head_dim = 32;
+  constexpr uint32_t dec_ffn = 128;
+  constexpr uint32_t vocab_size = 64;
+
+  // Build minimal valid HuggingFace tokenizer.json
+  std::string tok_json = "{\"model\":{\"vocab\":{";
+  const char* specials[] = {
+      "<pad>", "<bos>", "<eos>", "<audio_start>", "<audio_end>",
+      "<ctx_start>", "<ctx_end>", "<smooth>", "<verbatim>", "<blank>"};
+  for (uint32_t i = 0; i < 10; ++i) {
+    if (i > 0) tok_json += ",";
+    tok_json += "\"" + std::string(specials[i]) + "\":" + std::to_string(i);
+  }
+  const std::string alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
+  for (uint32_t i = 10; i < vocab_size; ++i) {
+    tok_json += ",\"";
+    tok_json.push_back(alphabet[(i - 10) % alphabet.size()]);
+    tok_json += "\":" + std::to_string(i);
+  }
+  tok_json += "},\"merges\":[]},\"added_tokens\":[]}";
+
+  uint32_t rng = 0x51A50001u;
+  auto next_f32 = [&](float scale) -> float {
+    rng = rng * 1664525u + 1013904223u;
+    const float u = static_cast<float>(rng >> 8) / static_cast<float>(1u << 24) - 0.5f;
+    return u * 2.0f * scale;
+  };
+
+  struct TensorRec {
+    std::string name;
+    std::string dtype;
+    std::vector<size_t> shape;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<TensorRec> tensors;
+
+  auto add_f32 = [&](std::string name, std::vector<size_t> shape, float scale, bool ones = false, bool zeros = false) {
+    size_t count = 1;
+    for (size_t d : shape) count *= d;
+    std::vector<float> vals(count, zeros ? 0.0f : 1.0f);
+    if (!ones && !zeros) {
+      for (size_t i = 0; i < count; ++i) vals[i] = next_f32(scale);
+    }
+    std::vector<uint8_t> bytes(count * sizeof(float));
+    std::memcpy(bytes.data(), vals.data(), bytes.size());
+    tensors.push_back({std::move(name), "f32", std::move(shape), std::move(bytes)});
+  };
+
+  const size_t h_out = (((n_mels - 1) / 2 + 1 - 1) / 2 + 1 - 1) / 2 + 1;
+  const size_t flat_dim = conv_ch * h_out;
+
+  add_f32("encoder.subsampler.conv1.weight", {conv_ch, 1, 3, 3}, 0.12f);
+  add_f32("encoder.subsampler.conv1.bias", {conv_ch}, 0.0f, false, true);
+  add_f32("encoder.subsampler.conv2.weight", {conv_ch, conv_ch, 3, 3}, 0.08f);
+  add_f32("encoder.subsampler.conv2.bias", {conv_ch}, 0.0f, false, true);
+  add_f32("encoder.subsampler.conv3.weight", {conv_ch, conv_ch, 3, 3}, 0.08f);
+  add_f32("encoder.subsampler.conv3.bias", {conv_ch}, 0.0f, false, true);
+  add_f32("encoder.subsampler.out_proj.weight", {enc_dim, flat_dim}, 0.04f);
+
+  for (uint32_t i = 0; i < enc_layers; ++i) {
+    std::string p = "encoder.layers." + std::to_string(i) + ".";
+    add_f32(p + "ln1.weight", {enc_dim}, 0.0f, true);
+    add_f32(p + "ln1.bias", {enc_dim}, 0.0f, false, true);
+    for (const char* proj : {"q_proj", "k_proj", "v_proj", "o_proj"}) {
+      add_f32(p + proj + ".weight", {enc_dim, enc_dim}, 0.06f);
+      add_f32(p + proj + ".bias", {enc_dim}, 0.0f, false, true);
+    }
+    add_f32(p + "ln2.weight", {enc_dim}, 0.0f, true);
+    add_f32(p + "ln2.bias", {enc_dim}, 0.0f, false, true);
+    add_f32(p + "fc1.weight", {enc_ffn, enc_dim}, 0.06f);
+    add_f32(p + "fc1.bias", {enc_ffn}, 0.0f, false, true);
+    add_f32(p + "fc2.weight", {enc_dim, enc_ffn}, 0.06f);
+    add_f32(p + "fc2.bias", {enc_dim}, 0.0f, false, true);
+  }
+
+  add_f32("encoder.ln_post.weight", {enc_dim}, 0.0f, true);
+  add_f32("encoder.ln_post.bias", {enc_dim}, 0.0f, false, true);
+  add_f32("encoder.proj1.weight", {enc_dim, enc_dim}, 0.06f);
+  add_f32("encoder.proj1.bias", {enc_dim}, 0.0f, false, true);
+  add_f32("encoder.proj2.weight", {dec_dim, enc_dim}, 0.06f);
+  add_f32("encoder.proj2.bias", {dec_dim}, 0.0f, false, true);
+
+  const size_t q_dim = dec_heads * dec_head_dim;
+  const size_t kv_dim = dec_kv_heads * dec_head_dim;
+  for (uint32_t i = 0; i < dec_layers; ++i) {
+    std::string p = "layers." + std::to_string(i) + ".";
+    add_f32(p + "input_layernorm.weight", {dec_dim}, 0.0f, true);
+    add_f32(p + "q_proj.weight", {q_dim, dec_dim}, 0.06f);
+    add_f32(p + "k_proj.weight", {kv_dim, dec_dim}, 0.06f);
+    add_f32(p + "v_proj.weight", {kv_dim, dec_dim}, 0.06f);
+    add_f32(p + "o_proj.weight", {dec_dim, q_dim}, 0.06f);
+    add_f32(p + "q_norm.weight", {dec_head_dim}, 0.0f, true);
+    add_f32(p + "k_norm.weight", {dec_head_dim}, 0.0f, true);
+    add_f32(p + "post_attention_layernorm.weight", {dec_dim}, 0.0f, true);
+    add_f32(p + "gate_proj.weight", {dec_ffn, dec_dim}, 0.06f);
+    add_f32(p + "up_proj.weight", {dec_ffn, dec_dim}, 0.06f);
+    add_f32(p + "down_proj.weight", {dec_dim, dec_ffn}, 0.06f);
+  }
+
+  // Q8Row embed_tokens: [vocab_size * float32 scales] + [vocab_size * dec_dim * int8]
+  {
+    std::vector<uint8_t> emb_bytes(vocab_size * sizeof(float) + vocab_size * dec_dim);
+    std::vector<float> scales(vocab_size, 0.1f / 127.0f);
+    std::memcpy(emb_bytes.data(), scales.data(), vocab_size * sizeof(float));
+    int8_t* q = reinterpret_cast<int8_t*>(emb_bytes.data() + vocab_size * sizeof(float));
+    for (uint32_t r = 0; r < vocab_size; ++r) {
+      for (uint32_t c = 0; c < dec_dim; ++c) {
+        rng = rng * 1664525u + 1013904223u;
+        q[r * dec_dim + c] = static_cast<int8_t>(static_cast<int32_t>((rng >> 24) & 0x7Fu) - 64);
+      }
+    }
+    // Keep <eos> (row 2) competitive enough to terminate cleanly after several tokens
+    for (uint32_t c = 0; c < dec_dim; ++c) {
+      q[2 * dec_dim + c] = static_cast<int8_t>((c % 4 == 0) ? 24 : -4);
+    }
+    tensors.push_back({"embed_tokens.weight", "q8_row", {vocab_size, dec_dim}, std::move(emb_bytes)});
+  }
+  add_f32("norm.weight", {dec_dim}, 0.0f, true);
+
+  auto align16 = [](uint64_t x) -> uint64_t { return (x + 15u) & ~uint64_t{15u}; };
+
+  const uint64_t tok_off = 256;
+  const uint64_t tok_len = tok_json.size();
+  const uint64_t vad_off = align16(tok_off + tok_len);
+  const uint64_t vad_len = 0;
+  const uint64_t weights_off = align16(vad_off + vad_len);
+
+  uint64_t cur = weights_off;
+  std::string index_json = "{";
+  std::vector<uint64_t> offsets;
+  offsets.reserve(tensors.size());
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    cur = align16(cur);
+    offsets.push_back(cur);
+    if (i > 0) index_json += ",";
+    index_json += "\"" + tensors[i].name + "\":{\"offset\":" + std::to_string(cur) +
+                  ",\"nbytes\":" + std::to_string(tensors[i].bytes.size()) +
+                  ",\"dtype\":\"" + tensors[i].dtype + "\",\"shape\":[";
+    for (size_t s = 0; s < tensors[i].shape.size(); ++s) {
+      if (s > 0) index_json += ",";
+      index_json += std::to_string(tensors[i].shape[s]);
+    }
+    index_json += "]}";
+    cur += tensors[i].bytes.size();
+  }
+  index_json += "}";
+
+  const uint64_t weights_len = cur - weights_off;
+  const uint64_t index_off = align16(cur);
+  const uint64_t index_len = index_json.size();
+
+#pragma pack(push, 1)
+  struct RawHeader {
+    char magic[4];
+    uint32_t version, tier, flags, n_mels, conv_downsample, chunk_tokens, lookahead_tokens, left_window_tokens;
+    uint32_t enc_layers, enc_dim, enc_heads, enc_ffn_dim, ctc_vocab_size, vocab_size;
+    uint32_t dec_layers, dec_dim, dec_heads, dec_kv_heads, dec_head_dim, dec_ffn_dim;
+    float rope_theta, rms_norm_eps;
+    uint64_t tok_off, tok_len, vad_off, vad_len, weights_off, weights_len, index_off, index_len;
+  };
+#pragma pack(pop)
+  static_assert(sizeof(RawHeader) <= 256, "RawHeader too large");
+
+  RawHeader hdr{};
+  std::memcpy(hdr.magic, "SYAR", 4);
+  hdr.version = 1;
+  hdr.tier = 0;
+  hdr.flags = kFlagDualWindow;
+  hdr.n_mels = n_mels;
+  hdr.conv_downsample = 8;
+  hdr.chunk_tokens = 13;
+  hdr.lookahead_tokens = 0;
+  hdr.left_window_tokens = 104;
+  hdr.enc_layers = enc_layers;
+  hdr.enc_dim = enc_dim;
+  hdr.enc_heads = enc_heads;
+  hdr.enc_ffn_dim = enc_ffn;
+  hdr.ctc_vocab_size = 0;
+  hdr.vocab_size = vocab_size;
+  hdr.dec_layers = dec_layers;
+  hdr.dec_dim = dec_dim;
+  hdr.dec_heads = dec_heads;
+  hdr.dec_kv_heads = dec_kv_heads;
+  hdr.dec_head_dim = dec_head_dim;
+  hdr.dec_ffn_dim = dec_ffn;
+  hdr.rope_theta = 1000000.0f;
+  hdr.rms_norm_eps = 1e-6f;
+  hdr.tok_off = tok_off;
+  hdr.tok_len = tok_len;
+  hdr.vad_off = vad_off;
+  hdr.vad_len = vad_len;
+  hdr.weights_off = weights_off;
+  hdr.weights_len = weights_len;
+  hdr.index_off = index_off;
+  hdr.index_len = index_len;
+
+  std::ofstream ofs(out_path, std::ios::binary);
+  if (!ofs) return false;
+  char hdr_buf[256]{};
+  std::memcpy(hdr_buf, &hdr, sizeof(hdr));
+  ofs.write(hdr_buf, 256);
+  ofs.write(tok_json.data(), static_cast<std::streamsize>(tok_json.size()));
+
+  auto pad_to = [&](uint64_t target) {
+    const uint64_t pos = static_cast<uint64_t>(ofs.tellp());
+    if (target > pos) {
+      std::vector<char> zeros(static_cast<size_t>(target - pos), 0);
+      ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+  };
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    pad_to(offsets[i]);
+    ofs.write(reinterpret_cast<const char*>(tensors[i].bytes.data()),
+              static_cast<std::streamsize>(tensors[i].bytes.size()));
+  }
+  pad_to(index_off);
+  ofs.write(index_json.data(), static_cast<std::streamsize>(index_json.size()));
+  return ofs.good();
+}
+
+std::vector<int16_t> make_speech_signal(
+    double duration_s,
+    double f0_hz,
+    double late_loud_burst_s = -1.0) {
+  const size_t n = static_cast<size_t>(duration_s * 16000.0);
+  std::vector<int16_t> pcm(n);
+  for (size_t i = 0; i < n; ++i) {
+    const double t = static_cast<double>(i) / 16000.0;
+    double amp = (t < 1.5) ? 14000.0 : (8000.0 + 3500.0 * std::sin(2.0 * 3.14159265 * 1.9 * t));
+    if (late_loud_burst_s > 0.0 && t >= late_loud_burst_s && t < late_loud_burst_s + 0.5) {
+      amp = 26000.0; // Forces a mel_max_log shift after earlier windows were cached
+    }
+    const double sig =
+        0.55 * std::sin(2.0 * 3.14159265 * (f0_hz + 60.0 * std::sin(2.0 * 3.14159265 * 0.6 * t)) * t) +
+        0.30 * std::sin(2.0 * 3.14159265 * (f0_hz * 2.3) * t) +
+        0.15 * std::sin(2.0 * 3.14159265 * (f0_hz * 4.1) * t);
+    pcm[i] = static_cast<int16_t>(std::clamp(amp * sig, -32767.0, 32767.0));
+  }
+  return pcm;
+}
+
+// Reference uncached decode: feeds the exact same PCM into a fresh session and flushes all
+// incremental caches via low_memory toggle right before syasr_session_finish().
+void run_uncached_reference(
+    const syasr_model_t* model,
+    const std::vector<int16_t>& pcm,
+    const char* context,
+    bool low_memory,
+    std::string& out_smooth,
+    std::string& out_verbatim) {
+  syasr_session_t* ref = syasr_session_create(model, 2);
+  syasr_session_set_low_memory(ref, low_memory ? 1 : 0);
+  syasr_session_begin(ref, context, SYASR_MODE_SMOOTH);
+  char buf[4096]{};
+  syasr_stream_result_t res{};
+  // Feed in one call (VAD still runs in 2560-sample sub-frames, matching chunked pcm_utterance).
+  syasr_session_feed_pcm(ref, pcm.data(), pcm.size(), buf, sizeof(buf), &res);
+  // Force full invalidation of all incremental caches while preserving pcm_utterance.
+  syasr_session_set_low_memory(ref, low_memory ? 0 : 1);
+  syasr_session_set_low_memory(ref, low_memory ? 1 : 0);
+
+  size_t len = 0;
+  syasr_session_finish(ref, buf, sizeof(buf), &len);
+  out_smooth.assign(buf, len);
+
+  size_t vlen = 0;
+  syasr_session_rerun_mode(ref, SYASR_MODE_VERBATIM, buf, sizeof(buf), &vlen);
+  out_verbatim.assign(buf, vlen);
+
+  syasr_session_destroy(ref);
+}
+
+bool check_streaming_cache_regressions() {
+  const auto model_path = std::filesystem::temp_directory_path() / "songyan-test-cache-regress.syasr";
+  if (!write_synthetic_syasr(model_path)) {
+    std::fprintf(stderr, "FAIL: could not write synthetic .syasr model\n");
+    return false;
+  }
+
+  char err[256]{};
+  syasr_model_t* model = syasr_model_open(model_path.c_str(), err, sizeof(err));
+  std::filesystem::remove(model_path);
+  if (!model) {
+    std::fprintf(stderr, "FAIL: syasr_model_open(synthetic): %s\n", err);
+    return false;
+  }
+
+  bool ok = true;
+  constexpr size_t kChunk = 2560; // 160 ms
+
+  // 1. Streaming vs uncached equivalence across short (2.5s), >8s (10.0s), >16s (18.0s),
+  //    and late-loud-burst (10.0s with mel_max_log shift at 9.0s) in BOTH default & low_memory modes.
+  struct UtteranceCase {
+    const char* name;
+    double dur_s;
+    double f0;
+    double burst_s;
+  };
+  const UtteranceCase cases[] = {
+      {"short_2.5s", 2.5, 220.0, -1.0},
+      {"medium_10s_1win", 10.0, 260.0, -1.0},
+      {"long_18s_2win", 18.0, 310.0, -1.0},
+      {"max_log_shift_10s", 10.0, 240.0, 9.0},
+  };
+
+  for (bool low_mem : {false, true}) {
+    syasr_session_t* sess = syasr_session_create(model, 2);
+    syasr_session_set_low_memory(sess, low_mem ? 1 : 0);
+
+    for (const auto& c : cases) {
+      auto pcm = make_speech_signal(c.dur_s, c.f0, c.burst_s);
+      syasr_session_begin(sess, "ctx", SYASR_MODE_SMOOTH);
+      char buf[4096]{};
+      syasr_stream_result_t res{};
+      int drafts = 0;
+      for (size_t off = 0; off < pcm.size(); off += kChunk) {
+        const size_t n = std::min(kChunk, pcm.size() - off);
+        syasr_session_feed_pcm(sess, pcm.data() + off, n, buf, sizeof(buf), &res);
+        if (res.kind == SYASR_EVENT_PARTIAL_DRAFT) drafts++;
+      }
+      if (c.dur_s >= 8.0 && drafts < 3) {
+        std::fprintf(stderr, "FAIL [%s low_mem=%d]: expected multiple streaming previews, got %d\n",
+                     c.name, low_mem ? 1 : 0, drafts);
+        ok = false;
+      }
+      size_t slen = 0;
+      syasr_session_finish(sess, buf, sizeof(buf), &slen);
+      std::string stream_smooth(buf, slen);
+
+      size_t vlen = 0;
+      syasr_session_rerun_mode(sess, SYASR_MODE_VERBATIM, buf, sizeof(buf), &vlen);
+      std::string stream_verb(buf, vlen);
+
+      std::string ref_smooth, ref_verb;
+      run_uncached_reference(model, pcm, "ctx", low_mem, ref_smooth, ref_verb);
+
+      if (stream_smooth != ref_smooth || stream_verb != ref_verb) {
+        std::fprintf(stderr,
+                     "FAIL [%s low_mem=%d]: streaming mismatch!\n"
+                     "  stream_smooth='%s' vs ref_smooth='%s'\n"
+                     "  stream_verb  ='%s' vs ref_verb  ='%s'\n",
+                     c.name, low_mem ? 1 : 0,
+                     stream_smooth.c_str(), ref_smooth.c_str(),
+                     stream_verb.c_str(), ref_verb.c_str());
+        ok = false;
+      }
+    }
+    syasr_session_destroy(sess);
+  }
+
+  // 2. Cache invalidation regressions:
+  //    (a) Pre-speech lead-in trimming (> 3.0s silence before speech onset)
+  //    (b) Mid-session syasr_session_set_context
+  //    (c) syasr_session_begin isolation between utterances
+  //    (d) syasr_session_trim_memory recovery
+  //    (e) Mid-session syasr_session_set_low_memory toggle
+  {
+    syasr_session_t* sess = syasr_session_create(model, 2);
+    char buf[4096]{};
+    syasr_stream_result_t res{};
+
+    // (a) Pre-speech lead-in trimming: 4.0s silence + 9.0s speech
+    std::vector<int16_t> lead_silence(16000 * 4, 0);
+    auto speech_a = make_speech_signal(9.0, 230.0);
+    std::vector<int16_t> lead_plus_a;
+    lead_plus_a.insert(lead_plus_a.end(), lead_silence.begin(), lead_silence.end());
+    lead_plus_a.insert(lead_plus_a.end(), speech_a.begin(), speech_a.end());
+
+    syasr_session_begin(sess, "", SYASR_MODE_SMOOTH);
+    for (size_t off = 0; off < lead_plus_a.size(); off += kChunk) {
+      syasr_session_feed_pcm(sess, lead_plus_a.data() + off, std::min(kChunk, lead_plus_a.size() - off),
+                             buf, sizeof(buf), &res);
+    }
+    size_t len = 0;
+    syasr_session_finish(sess, buf, sizeof(buf), &len);
+    std::string got_lead(buf, len);
+    std::string ref_lead_s, ref_lead_v;
+    run_uncached_reference(model, lead_plus_a, "", false, ref_lead_s, ref_lead_v);
+    if (got_lead != ref_lead_s) {
+      std::fprintf(stderr, "FAIL [pre-speech trim]: got='%s' expected='%s'\n", got_lead.c_str(), ref_lead_s.c_str());
+      ok = false;
+    }
+
+    // (b) Mid-session syasr_session_set_context after 9.0s (past 8s window boundary)
+    auto speech_ctx = make_speech_signal(10.5, 290.0);
+    const size_t split_at = 16000 * 9;
+    syasr_session_begin(sess, "alpha", SYASR_MODE_SMOOTH);
+    for (size_t off = 0; off < split_at; off += kChunk) {
+      syasr_session_feed_pcm(sess, speech_ctx.data() + off, std::min(kChunk, split_at - off),
+                             buf, sizeof(buf), &res);
+    }
+    syasr_session_set_context(sess, "beta_context_update");
+    for (size_t off = split_at; off < speech_ctx.size(); off += kChunk) {
+      syasr_session_feed_pcm(sess, speech_ctx.data() + off, std::min(kChunk, speech_ctx.size() - off),
+                             buf, sizeof(buf), &res);
+    }
+    syasr_session_finish(sess, buf, sizeof(buf), &len);
+    std::string got_ctx(buf, len);
+    std::string ref_ctx_s, ref_ctx_v;
+    run_uncached_reference(model, speech_ctx, "beta_context_update", false, ref_ctx_s, ref_ctx_v);
+    if (got_ctx != ref_ctx_s) {
+      std::fprintf(stderr, "FAIL [mid-session set_context]: got='%s' expected='%s'\n",
+                   got_ctx.c_str(), ref_ctx_s.c_str());
+      ok = false;
+    }
+
+    // (c) syasr_session_begin isolation + (d) syasr_session_trim_memory recovery
+    auto speech_b = make_speech_signal(10.0, 370.0);
+    syasr_session_trim_memory(sess);
+    syasr_session_begin(sess, "ctx2", SYASR_MODE_SMOOTH);
+    for (size_t off = 0; off < speech_b.size(); off += kChunk) {
+      syasr_session_feed_pcm(sess, speech_b.data() + off, std::min(kChunk, speech_b.size() - off),
+                             buf, sizeof(buf), &res);
+    }
+    syasr_session_finish(sess, buf, sizeof(buf), &len);
+    std::string got_b(buf, len);
+    std::string ref_b_s, ref_b_v;
+    run_uncached_reference(model, speech_b, "ctx2", false, ref_b_s, ref_b_v);
+    if (got_b != ref_b_s) {
+      std::fprintf(stderr, "FAIL [trim_memory + begin]: got='%s' expected='%s'\n",
+                   got_b.c_str(), ref_b_s.c_str());
+      ok = false;
+    }
+
+    // (e) Mid-session syasr_session_set_low_memory toggle after 9.0s
+    syasr_session_begin(sess, "ctx2", SYASR_MODE_SMOOTH);
+    for (size_t off = 0; off < split_at; off += kChunk) {
+      syasr_session_feed_pcm(sess, speech_ctx.data() + off, std::min(kChunk, split_at - off),
+                             buf, sizeof(buf), &res);
+    }
+    syasr_session_set_low_memory(sess, 1);
+    for (size_t off = split_at; off < speech_ctx.size(); off += kChunk) {
+      syasr_session_feed_pcm(sess, speech_ctx.data() + off, std::min(kChunk, speech_ctx.size() - off),
+                             buf, sizeof(buf), &res);
+    }
+    syasr_session_finish(sess, buf, sizeof(buf), &len);
+    std::string got_toggle(buf, len);
+    std::string ref_toggle_s, ref_toggle_v;
+    run_uncached_reference(model, speech_ctx, "ctx2", true, ref_toggle_s, ref_toggle_v);
+    if (got_toggle != ref_toggle_s) {
+      std::fprintf(stderr, "FAIL [mid-session set_low_memory]: got='%s' expected='%s'\n",
+                   got_toggle.c_str(), ref_toggle_s.c_str());
+      ok = false;
+    }
+
+    syasr_session_destroy(sess);
+  }
+
+  syasr_model_close(model);
+  return ok;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
   if (!check_dictation_numbers() || !check_english_numbers() || !check_display_format() ||
-      !check_ending()) return 1;
+      !check_ending() || !check_streaming_cache_regressions()) return 1;
   if (argc < 2) return 0;
   if (std::string_view(argv[1]) == "--editor") return argc == 3 && check_standalone_editor(argv[2]) && check_nested_index(argv[2]) ? 0 : 1;
   char err[256] = {0};
