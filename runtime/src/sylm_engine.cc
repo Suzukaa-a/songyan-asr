@@ -1884,6 +1884,76 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
         }
         return;
       }
+#elif defined(__AVX2__)
+      if (N >= 4 && C <= kMaxBatchedCols) {
+        alignas(32) int8_t w_u[kMaxBatchedCols];
+        float ws_u[kMaxBatchedCols / 32];
+        const __m128i mask0f = _mm_set1_epi8(0x0F);
+        const __m256i bias8 = _mm256_set1_epi8(8);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        for (uint32_t r = r_begin; r < r_end; ++r) {
+          const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
+          const size_t base = size_t(r) * n_groups;
+          for (uint32_t g = 0; g < n_groups; ++g) {
+            __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w_row + g * 16));
+            __m128i lo = _mm_and_si128(packed, mask0f);
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
+            __m256i w32 = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), bias8);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(w_u + g * 32), w32);
+            ws_u[g] = read_scale(mat, base + g);
+          }
+          uint32_t b = 0;
+          for (; b + 3 < N; b += 4) {
+            const int8_t* q0 = qx_all + static_cast<size_t>(b) * C;
+            const int8_t* q1 = q0 + C;
+            const int8_t* q2 = q1 + C;
+            const int8_t* q3 = q2 + C;
+            __m128 facc = _mm_setzero_ps();
+            for (uint32_t g = 0; g < n_groups; ++g) {
+              const uint32_t off = g * 32;
+              __m256i w32 = _mm256_load_si256(reinterpret_cast<const __m256i*>(w_u + off));
+              __m256i aw = _mm256_sign_epi8(w32, w32);
+
+              __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + off));
+              __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q1 + off));
+              __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q2 + off));
+              __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q3 + off));
+
+              __m256i a0 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x0, w32)), ones16);
+              __m256i a1 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x1, w32)), ones16);
+              __m256i a2 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x2, w32)), ones16);
+              __m256i a3 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x3, w32)), ones16);
+
+              __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+              __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+              __m128i s2 = _mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1));
+              __m128i s3 = _mm_add_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1));
+              __m128i s4 = _mm_hadd_epi32(_mm_hadd_epi32(s0, s1), _mm_hadd_epi32(s2, s3));
+
+              __m128 fg = _mm_cvtepi32_ps(s4);
+              __m128 ws = _mm_set1_ps(ws_u[g]);
+#if defined(__FMA__) || defined(_MSC_VER)
+              facc = _mm_fmadd_ps(fg, ws, facc);
+#else
+              facc = _mm_add_ps(facc, _mm_mul_ps(fg, ws));
+#endif
+            }
+            facc = _mm_mul_ps(facc, _mm_loadu_ps(xs_all + b));
+            alignas(16) float out4[4];
+            _mm_store_ps(out4, facc);
+            out_all[static_cast<size_t>(b) * R + r] = out4[0];
+            out_all[static_cast<size_t>(b + 1) * R + r] = out4[1];
+            out_all[static_cast<size_t>(b + 2) * R + r] = out4[2];
+            out_all[static_cast<size_t>(b + 3) * R + r] = out4[3];
+          }
+          for (; b < N; ++b) {
+            const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
+            out_all[static_cast<size_t>(b) * R + r] = dot_q4_g32_row(
+                w_row, mat, base, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
+          }
+        }
+        return;
+      }
 #endif
       // Generic row-outer fallback (keeps each weight row hot in L1 across all N vectors).
       for (uint32_t r = r_begin; r < r_end; ++r) {
@@ -1967,6 +2037,72 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
             out_all[static_cast<size_t>(b) * R + r] =
                 dot_q8_row(w_row, w_scale, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
 #endif
+          }
+        }
+        return;
+      }
+#elif defined(__AVX2__)
+      if (N >= 4) {
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        for (uint32_t r = r_begin; r < r_end; ++r) {
+          const int8_t* w_row = idata + static_cast<size_t>(r) * C;
+          const float w_scale = mat.scales[r];
+          uint32_t b = 0;
+          for (; b + 3 < N; b += 4) {
+            const int8_t* q0 = qx_all + static_cast<size_t>(b) * C;
+            const int8_t* q1 = q0 + C;
+            const int8_t* q2 = q1 + C;
+            const int8_t* q3 = q2 + C;
+            __m256i acc0 = _mm256_setzero_si256();
+            __m256i acc1 = _mm256_setzero_si256();
+            __m256i acc2 = _mm256_setzero_si256();
+            __m256i acc3 = _mm256_setzero_si256();
+            uint32_t i = 0;
+            for (; i + 32 <= C; i += 32) {
+              __m256i vw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_row + i));
+              __m256i aw = _mm256_sign_epi8(vw, vw);
+
+              __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + i));
+              __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q1 + i));
+              __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q2 + i));
+              __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q3 + i));
+
+              acc0 = _mm256_add_epi32(
+                  acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x0, vw)), ones16));
+              acc1 = _mm256_add_epi32(
+                  acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x1, vw)), ones16));
+              acc2 = _mm256_add_epi32(
+                  acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x2, vw)), ones16));
+              acc3 = _mm256_add_epi32(
+                  acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x3, vw)), ones16));
+            }
+            __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(acc0), _mm256_extracti128_si256(acc0, 1));
+            __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(acc1), _mm256_extracti128_si256(acc1, 1));
+            __m128i s2 = _mm_add_epi32(_mm256_castsi256_si128(acc2), _mm256_extracti128_si256(acc2, 1));
+            __m128i s3 = _mm_add_epi32(_mm256_castsi256_si128(acc3), _mm256_extracti128_si256(acc3, 1));
+            __m128i s4 = _mm_hadd_epi32(_mm_hadd_epi32(s0, s1), _mm_hadd_epi32(s2, s3));
+            alignas(16) int32_t sums[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(sums), s4);
+            for (; i < C; ++i) {
+              const int32_t wv = static_cast<int32_t>(w_row[i]);
+              sums[0] += wv * static_cast<int32_t>(q0[i]);
+              sums[1] += wv * static_cast<int32_t>(q1[i]);
+              sums[2] += wv * static_cast<int32_t>(q2[i]);
+              sums[3] += wv * static_cast<int32_t>(q3[i]);
+            }
+            out_all[static_cast<size_t>(b) * R + r] =
+                static_cast<float>(sums[0]) * (w_scale * xs_all[b]);
+            out_all[static_cast<size_t>(b + 1) * R + r] =
+                static_cast<float>(sums[1]) * (w_scale * xs_all[b + 1]);
+            out_all[static_cast<size_t>(b + 2) * R + r] =
+                static_cast<float>(sums[2]) * (w_scale * xs_all[b + 2]);
+            out_all[static_cast<size_t>(b + 3) * R + r] =
+                static_cast<float>(sums[3]) * (w_scale * xs_all[b + 3]);
+          }
+          for (; b < N; ++b) {
+            const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
+            out_all[static_cast<size_t>(b) * R + r] =
+                dot_q8_row(w_row, w_scale, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
           }
         }
         return;
@@ -2409,6 +2545,15 @@ void songyan::QuantScratch::prefill(const QMatrix& m, const float* x, float* y, 
     quantize_batch(x, batch, m.cols, q.data(), scales.data(), pack.data());
     if (m.is_int4) matmul_q4_i8mm<true>(m, x, q.data(), pack.data(), scales.data(), batch, y);
     else matmul_q8_i8mm<true>(m, x, q.data(), pack.data(), scales.data(), batch, y);
+    return;
+  }
+#elif defined(__AVX2__)
+  if (batch > 1 && m.cols <= kMaxBatchedCols && !m.english.down) {
+    const size_t count = static_cast<size_t>(batch) * m.cols;
+    if (q.size() < count) q.resize(count);
+    if (scales.size() < batch) scales.resize(batch);
+    quantize_batch(x, batch, m.cols, q.data(), scales.data());
+    matmul_q_batch_prequant(m, x, q.data(), scales.data(), batch, y);
     return;
   }
 #endif

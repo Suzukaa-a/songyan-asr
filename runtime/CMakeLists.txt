@@ -59,6 +59,10 @@ if(SONGYAN_ASR_BUILD_TESTS)
   target_link_libraries(test_syasr_runtime PRIVATE songyan_asr)
   add_test(NAME syasr_runtime_smoke COMMAND test_syasr_runtime)
 
+  add_executable(test_quant_prefill tests/test_quant_prefill.cc)
+  target_link_libraries(test_quant_prefill PRIVATE songyan_speech)
+  add_test(NAME quant_prefill COMMAND test_quant_prefill)
+
   add_executable(syasr_bench tests/bench_wav.cc)
   target_link_libraries(syasr_bench PRIVATE songyan_asr)
 endif()
