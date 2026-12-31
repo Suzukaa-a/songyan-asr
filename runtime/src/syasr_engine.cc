@@ -216,10 +216,6 @@ constexpr uint32_t kExpectedVersion = 1;
 constexpr uint32_t kFlagHadamardG32 = 1u << 4;
 constexpr uint32_t kFlagDualWindow = 1u << 5;
 constexpr int kSampleRate = 16000;
-constexpr int kFftSize = 400;   // 25 ms window (exact Whisper/Qwen3 n_fft=400)
-constexpr int kHopLength = 160; // 10 ms hop (100 Hz)
-constexpr int kNumBins = kFftSize / 2 + 1; // 201 frequency bins
-constexpr float kPi = 3.14159265358979323846f;
 
 constexpr int32_t kTokPad = 0;
 constexpr int32_t kTokBos = 1;
