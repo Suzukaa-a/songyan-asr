@@ -6,6 +6,7 @@
 // and embedded ByteLevel BPE tokenizer.
 
 #include "songyan_asr.h"
+#include "mel_extractor.h"
 
 #include <algorithm>
 #include <array>
@@ -2699,140 +2700,10 @@ void rms_norm(const float* x, const float* w, float* y, size_t d, float eps) {
 }
 
 // ---------------------------------------------------------------------------
-// Exact Whisper/Qwen3 128-bin 100 Hz Log-Mel Extractor (N=400 DFT, reflect pad)
+// Exact Whisper/Qwen3 128-bin 100 Hz Log-Mel Extractor (mixed-radix N=400 RFFT)
 // ---------------------------------------------------------------------------
 
-inline float hz_to_mel_slaney(float hz) {
-  constexpr float f_sp = 200.0f / 3.0f;
-  constexpr float min_log_hz = 1000.0f;
-  constexpr float min_log_mel = min_log_hz / f_sp;
-  const float logstep = std::log(6.4f) / 27.0f;
-  return (hz >= min_log_hz) ? (min_log_mel + std::log(hz / min_log_hz) / logstep) : (hz / f_sp);
-}
-
-inline float mel_to_hz_slaney(float mel) {
-  constexpr float f_sp = 200.0f / 3.0f;
-  constexpr float min_log_hz = 1000.0f;
-  constexpr float min_log_mel = min_log_hz / f_sp;
-  const float logstep = std::log(6.4f) / 27.0f;
-  return (mel >= min_log_mel) ? (min_log_hz * std::exp(logstep * (mel - min_log_mel))) : (mel * f_sp);
-}
-
-struct MelExtractor {
-  int n_mels = 128;
-  std::vector<float> hann;
-  std::vector<float> dft_cos; // [kNumBins * kFftSize]
-  std::vector<float> dft_sin; // [kNumBins * kFftSize]
-  std::vector<float> mel_fb;  // [n_mels * kNumBins]
-
-  explicit MelExtractor(int mels)
-      : n_mels(mels),
-        hann(kFftSize),
-        dft_cos(kNumBins * kFftSize),
-        dft_sin(kNumBins * kFftSize),
-        mel_fb(static_cast<size_t>(mels) * kNumBins, 0.0f) {
-    // Periodic Hann window matching torch.hann_window(400)
-    for (int i = 0; i < kFftSize; ++i) {
-      hann[i] = 0.5f * (1.0f - std::cos(2.0f * kPi * static_cast<float>(i) / static_cast<float>(kFftSize)));
-    }
-    // Precompute exact 400-point DFT basis folded with Hann window.
-    for (int k = 0; k < kNumBins; ++k) {
-      const float base = -2.0f * kPi * static_cast<float>(k) / static_cast<float>(kFftSize);
-      for (int n = 0; n < kFftSize; ++n) {
-        const float ang = base * static_cast<float>(n);
-        dft_cos[static_cast<size_t>(k) * kFftSize + n] = std::cos(ang) * hann[n];
-        dft_sin[static_cast<size_t>(k) * kFftSize + n] = std::sin(ang) * hann[n];
-      }
-    }
-    // Exact Slaney-normalized triangular Mel filterbank for n_fft=400, sr=16000.
-    const float mel_min = hz_to_mel_slaney(0.0f);
-    const float mel_max = hz_to_mel_slaney(static_cast<float>(kSampleRate) * 0.5f);
-    std::vector<float> f_pts(static_cast<size_t>(n_mels + 2));
-    for (int i = 0; i < n_mels + 2; ++i) {
-      float m = mel_min + (mel_max - mel_min) * static_cast<float>(i) / static_cast<float>(n_mels + 1);
-      f_pts[static_cast<size_t>(i)] = mel_to_hz_slaney(m);
-    }
-    for (int m = 0; m < n_mels; ++m) {
-      float f_l = f_pts[static_cast<size_t>(m)];
-      float f_c = f_pts[static_cast<size_t>(m + 1)];
-      float f_r = f_pts[static_cast<size_t>(m + 2)];
-      float enorm = 2.0f / std::max(f_r - f_l, 1e-6f);
-      for (int k = 0; k < kNumBins; ++k) {
-        float freq = static_cast<float>(k) * (static_cast<float>(kSampleRate) / static_cast<float>(kFftSize));
-        float w = 0.0f;
-        if (freq >= f_l && freq <= f_c) {
-          w = (freq - f_l) / std::max(f_c - f_l, 1e-6f);
-        } else if (freq > f_c && freq <= f_r) {
-          w = (f_r - freq) / std::max(f_r - f_c, 1e-6f);
-        }
-        mel_fb[static_cast<size_t>(m) * kNumBins + k] = w * enorm;
-      }
-    }
-  }
-
-  // Extract full Whisper-compatible [n_mels, T] log-Mel from a PCM utterance (exact center reflect pad).
-  void extract_utterance(
-      const std::vector<float>& pcm,
-      MmapBuf<float>& out_mel_ft,
-      size_t& out_frames,
-      ThreadPool& pool,
-      float* out_max_log = nullptr,
-      size_t max_samples = 0) const {
-    const size_t n = (max_samples > 0 && max_samples < pcm.size()) ? max_samples : pcm.size();
-    if (n == 0) {
-      out_mel_ft.release();
-      out_frames = 0;
-      if (out_max_log) *out_max_log = -1e30f;
-      return;
-    }
-    constexpr int kPad = kFftSize / 2; // 200
-    MmapBuf<float> padded;
-    padded.assign_zero(n + 2 * kPad);
-    for (int i = 0; i < kPad; ++i) {
-      size_t src = std::min(n - 1, static_cast<size_t>(kPad - i));
-      padded[static_cast<size_t>(i)] = pcm[src];
-      size_t src_r = (n > static_cast<size_t>(i + 2)) ? (n - 2 - static_cast<size_t>(i)) : 0;
-      padded[kPad + n + static_cast<size_t>(i)] = pcm[src_r];
-    }
-    std::memcpy(padded.data() + kPad, pcm.data(), n * sizeof(float));
-
-    const size_t raw_frames = (padded.size() - kFftSize) / kHopLength + 1;
-    out_frames = raw_frames > 1 ? (raw_frames - 1) : raw_frames;
-    out_mel_ft.assign_zero(static_cast<size_t>(n_mels) * out_frames);
-
-    std::vector<float> frame_max(out_frames, -1e30f);
-    pool.parallel_for(out_frames, [&](size_t t0, size_t t1) {
-      float mag2[kNumBins];
-      for (size_t t = t0; t < t1; ++t) {
-        const float* frame = padded.data() + t * kHopLength;
-        for (int k = 0; k < kNumBins; ++k) {
-          const float re = dot_f32(dft_cos.data() + static_cast<size_t>(k) * kFftSize, frame, kFftSize);
-          const float im = dot_f32(dft_sin.data() + static_cast<size_t>(k) * kFftSize, frame, kFftSize);
-          mag2[k] = re * re + im * im;
-        }
-        float local_max = -1e30f;
-        for (int m = 0; m < n_mels; ++m) {
-          const float e = std::max(1e-10f, dot_f32(mel_fb.data() + static_cast<size_t>(m) * kNumBins, mag2, kNumBins));
-          const float lv = std::log10(e);
-          out_mel_ft[static_cast<size_t>(m) * out_frames + t] = lv;
-          if (lv > local_max) local_max = lv;
-        }
-        frame_max[t] = local_max;
-      }
-    });
-    float max_log = -1e30f;
-    for (float fm : frame_max) {
-      if (fm > max_log) max_log = fm;
-    }
-    if (out_max_log) *out_max_log = max_log;
-    const float floor_log = max_log - 8.0f;
-    const size_t total = out_mel_ft.size();
-    float* mel_ptr = out_mel_ft.data();
-    for (size_t i = 0; i < total; ++i) {
-      mel_ptr[i] = (std::max(mel_ptr[i], floor_log) + 4.0f) * 0.25f;
-    }
-  }
-};
+using songyan::asr::MelExtractor;
 
 // ---------------------------------------------------------------------------
 // Pre-resolved Model Weight Pointers (Zero hash-map lookups during inference)
