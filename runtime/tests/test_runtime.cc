@@ -274,9 +274,365 @@ static bool check_ending() {
   return ok;
 }
 
+static bool write_synthetic_syasr(const std::filesystem::path& path) {
+  constexpr uint32_t kNMels = 64;
+  constexpr uint32_t kConvCh = 4;
+  constexpr uint32_t kEncLayers = 1;
+  constexpr uint32_t kEncDim = 32;
+  constexpr uint32_t kEncHeads = 2;
+  constexpr uint32_t kEncFfn = 64;
+  constexpr uint32_t kDecLayers = 2;
+  constexpr uint32_t kDecDim = 96;
+  constexpr uint32_t kDecHeads = 3;
+  constexpr uint32_t kDecKvHeads = 1;
+  constexpr uint32_t kDecHeadDim = 32;
+  constexpr uint32_t kDecFfn = 96;
+  constexpr uint32_t kVocab = 80;
+
+  // Build minimal ByteLevelBPE tokenizer JSON with 80 tokens (0..9 special, 10..79 printable ASCII).
+  std::string tok_json = "{\"model\":{\"vocab\":{";
+  const char* specials[10] = {"<pad>", "<bos>", "<eos>", "<as>", "<ae>", "<cs>", "<ce>", "<sm>", "<vb>", "<blk>"};
+  for (uint32_t i = 0; i < kVocab; ++i) {
+    if (i > 0) tok_json += ",";
+    tok_json += "\"";
+    if (i < 10) {
+      tok_json += specials[i];
+    } else {
+      const char ch = static_cast<char>('a' + ((i - 10) % 26));
+      const char tag = static_cast<char>('0' + ((i - 10) / 26));
+      tok_json.push_back(ch);
+      if (i >= 36) tok_json.push_back(tag);
+    }
+    tok_json += "\":" + std::to_string(i);
+  }
+  tok_json += "},\"merges\":[]}}";
+
+  std::vector<uint8_t> weights;
+  std::string index_json = "{";
+  bool first_tensor = true;
+  uint32_t rng = 0x12345678u;
+  auto next_f = [&](float scale) -> float {
+    rng = rng * 1664525u + 1013904223u;
+    const float u = static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f - 1.0f;
+    return u * scale;
+  };
+
+  auto add_tensor_raw = [&](const std::string& name, const char* dtype,
+                            const std::vector<size_t>& shape, const void* data, size_t nbytes) {
+    while (weights.size() % 16 != 0) weights.push_back(0);
+    const size_t rel_off = weights.size();
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    weights.insert(weights.end(), bytes, bytes + nbytes);
+    if (!first_tensor) index_json += ",";
+    first_tensor = false;
+    index_json += "\"" + name + "\":{\"offset\":";
+    index_json += std::to_string(rel_off); // patched with weights_off below
+    index_json += ",\"nbytes\":" + std::to_string(nbytes) + ",\"dtype\":\"" + dtype + "\",\"shape\":[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (i > 0) index_json += ",";
+      index_json += std::to_string(shape[i]);
+    }
+    index_json += "]}";
+  };
+
+  auto add_f32 = [&](const std::string& name, const std::vector<size_t>& shape, float constant_val,
+                     float rand_scale = 0.0f) {
+    size_t n = 1;
+    for (size_t d : shape) n *= d;
+    std::vector<float> buf(n, constant_val);
+    if (rand_scale > 0.0f) {
+      for (float& v : buf) v = next_f(rand_scale);
+    }
+    add_tensor_raw(name, "f32", shape, buf.data(), buf.size() * sizeof(float));
+  };
+
+  // Encoder Conv2D subsampler + projections.
+  add_f32("encoder.subsampler.conv1.weight", {kConvCh, 1, 3, 3}, 0.0f, 0.15f);
+  add_f32("encoder.subsampler.conv1.bias", {kConvCh}, 0.0f);
+  add_f32("encoder.subsampler.conv2.weight", {kConvCh, kConvCh, 3, 3}, 0.0f, 0.15f);
+  add_f32("encoder.subsampler.conv2.bias", {kConvCh}, 0.0f);
+  add_f32("encoder.subsampler.conv3.weight", {kConvCh, kConvCh, 3, 3}, 0.0f, 0.15f);
+  add_f32("encoder.subsampler.conv3.bias", {kConvCh}, 0.0f);
+  add_f32("encoder.subsampler.out_proj.weight", {kEncDim, kConvCh * 8}, 0.0f, 0.15f);
+  add_f32("encoder.ln_post.weight", {kEncDim}, 1.0f);
+  add_f32("encoder.ln_post.bias", {kEncDim}, 0.0f);
+  add_f32("encoder.proj1.weight", {kEncDim, kEncDim}, 0.0f, 0.15f);
+  add_f32("encoder.proj1.bias", {kEncDim}, 0.0f);
+  add_f32("encoder.proj2.weight", {kDecDim, kEncDim}, 0.0f, 0.15f);
+  add_f32("encoder.proj2.bias", {kDecDim}, 0.0f);
+  add_f32("encoder.ctc_norm.weight", {kEncDim}, 1.0f);
+  add_f32("encoder.ctc_proj.weight", {kDecDim, kEncDim}, 0.0f, 0.15f);
+
+  for (uint32_t i = 0; i < kEncLayers; ++i) {
+    const std::string p = "encoder.layers." + std::to_string(i) + ".";
+    add_f32(p + "ln1.weight", {kEncDim}, 1.0f);
+    add_f32(p + "ln1.bias", {kEncDim}, 0.0f);
+    add_f32(p + "q_proj.weight", {kEncDim, kEncDim}, 0.0f, 0.15f);
+    add_f32(p + "q_proj.bias", {kEncDim}, 0.0f);
+    add_f32(p + "k_proj.weight", {kEncDim, kEncDim}, 0.0f, 0.15f);
+    add_f32(p + "k_proj.bias", {kEncDim}, 0.0f);
+    add_f32(p + "v_proj.weight", {kEncDim, kEncDim}, 0.0f, 0.15f);
+    add_f32(p + "v_proj.bias", {kEncDim}, 0.0f);
+    add_f32(p + "o_proj.weight", {kEncDim, kEncDim}, 0.0f, 0.15f);
+    add_f32(p + "o_proj.bias", {kEncDim}, 0.0f);
+    add_f32(p + "ln2.weight", {kEncDim}, 1.0f);
+    add_f32(p + "ln2.bias", {kEncDim}, 0.0f);
+    add_f32(p + "fc1.weight", {kEncFfn, kEncDim}, 0.0f, 0.15f);
+    add_f32(p + "fc1.bias", {kEncFfn}, 0.0f);
+    add_f32(p + "fc2.weight", {kEncDim, kEncFfn}, 0.0f, 0.15f);
+    add_f32(p + "fc2.bias", {kEncDim}, 0.0f);
+  }
+
+  // Tied Q8Row embed_tokens [kVocab, kDecDim]: one-hot basis e_r so layer 0 FFN drives a
+  // deterministic 70-token chain (10 -> 11 -> ... -> 79 -> EOS), exceeding prefill_len + 48.
+  std::vector<uint8_t> emb_bytes(kVocab * sizeof(float) + kVocab * kDecDim, 0);
+  auto* emb_scales = reinterpret_cast<float*>(emb_bytes.data());
+  auto* emb_q = reinterpret_cast<int8_t*>(emb_bytes.data() + kVocab * sizeof(float));
+  for (uint32_t r = 0; r < kVocab; ++r) {
+    emb_scales[r] = 0.01f;
+    emb_q[r * kDecDim + r] = 100;
+  }
+  add_tensor_raw("embed_tokens.weight", "q8_row", {kVocab, kDecDim}, emb_bytes.data(), emb_bytes.size());
+  add_f32("norm.weight", {kDecDim}, 1.0f);
+
+  std::vector<float> eye(kDecFfn * kDecDim, 0.0f);
+  for (uint32_t d = 0; d < kDecDim; ++d) eye[d * kDecDim + d] = 1.0f;
+  std::vector<float> shift(kDecDim * kDecFfn, 0.0f);
+  shift[10 * kDecFfn + 7] = 6.0f; // <smooth> (7) -> 10
+  shift[11 * kDecFfn + 8] = 6.0f; // <verbatim> (8) -> 11
+  for (uint32_t r = 10; r + 1 < kVocab; ++r) {
+    shift[(r + 1) * kDecFfn + r] = 6.0f;
+  }
+  shift[2 * kDecFfn + (kVocab - 1)] = 6.0f; // 79 -> <eos> (2)
+
+  for (uint32_t i = 0; i < kDecLayers; ++i) {
+    const std::string p = "layers." + std::to_string(i) + ".";
+    add_f32(p + "input_layernorm.weight", {kDecDim}, 1.0f);
+    add_f32(p + "q_proj.weight", {kDecHeads * kDecHeadDim, kDecDim}, 0.0f, 0.01f);
+    add_f32(p + "k_proj.weight", {kDecKvHeads * kDecHeadDim, kDecDim}, 0.0f, 0.01f);
+    add_f32(p + "v_proj.weight", {kDecKvHeads * kDecHeadDim, kDecDim}, 0.0f, 0.01f);
+    add_f32(p + "o_proj.weight", {kDecDim, kDecHeads * kDecHeadDim}, 0.0f, 0.01f);
+    add_f32(p + "q_norm.weight", {kDecHeadDim}, 1.0f);
+    add_f32(p + "k_norm.weight", {kDecHeadDim}, 1.0f);
+    add_f32(p + "post_attention_layernorm.weight", {kDecDim}, 1.0f);
+    if (i == 0) {
+      add_tensor_raw(p + "gate_proj.weight", "f32", {kDecFfn, kDecDim}, eye.data(), eye.size() * sizeof(float));
+      add_tensor_raw(p + "up_proj.weight", "f32", {kDecFfn, kDecDim}, eye.data(), eye.size() * sizeof(float));
+      add_tensor_raw(p + "down_proj.weight", "f32", {kDecDim, kDecFfn}, shift.data(), shift.size() * sizeof(float));
+    } else {
+      add_f32(p + "gate_proj.weight", {kDecFfn, kDecDim}, 0.0f, 0.01f);
+      add_f32(p + "up_proj.weight", {kDecFfn, kDecDim}, 0.0f, 0.01f);
+      add_f32(p + "down_proj.weight", {kDecDim, kDecFfn}, 0.0f, 0.01f);
+    }
+  }
+  index_json += "}";
+
+  constexpr size_t kHeaderSize = 256;
+  const uint64_t tok_off = kHeaderSize;
+  const uint64_t tok_len = tok_json.size();
+  const uint64_t weights_off = ((tok_off + tok_len) + 15u) & ~uint64_t{15u};
+  const uint64_t weights_len = weights.size();
+
+  // Rebase relative tensor offsets in index_json by weights_off.
+  std::string patched_index;
+  patched_index.reserve(index_json.size() + 256);
+  const std::string key = "\"offset\":";
+  size_t pos = 0;
+  while (pos < index_json.size()) {
+    const size_t hit = index_json.find(key, pos);
+    if (hit == std::string::npos) {
+      patched_index.append(index_json, pos, std::string::npos);
+      break;
+    }
+    patched_index.append(index_json, pos, hit - pos + key.size());
+    size_t num_start = hit + key.size();
+    size_t num_end = num_start;
+    while (num_end < index_json.size() && index_json[num_end] >= '0' && index_json[num_end] <= '9') ++num_end;
+    const uint64_t rel = std::strtoull(index_json.substr(num_start, num_end - num_start).c_str(), nullptr, 10);
+    patched_index += std::to_string(weights_off + rel);
+    pos = num_end;
+  }
+
+  const uint64_t index_off = weights_off + weights_len;
+  const uint64_t index_len = patched_index.size();
+
+#pragma pack(push, 1)
+  struct RawHeader {
+    char magic[4];
+    uint32_t version, tier, flags, n_mels, conv_downsample, chunk_tokens, lookahead_tokens, left_window_tokens;
+    uint32_t enc_layers, enc_dim, enc_heads, enc_ffn_dim, ctc_vocab_size, vocab_size;
+    uint32_t dec_layers, dec_dim, dec_heads, dec_kv_heads, dec_head_dim, dec_ffn_dim;
+    float rope_theta, rms_norm_eps;
+    uint64_t tok_off, tok_len, vad_off, vad_len, weights_off, weights_len, index_off, index_len;
+  };
+#pragma pack(pop)
+  RawHeader hdr{};
+  std::memcpy(hdr.magic, "SYAR", 4);
+  hdr.version = 1;
+  hdr.tier = 0;
+  hdr.flags = 0;
+  hdr.n_mels = kNMels;
+  hdr.conv_downsample = 8;
+  hdr.chunk_tokens = 13;
+  hdr.lookahead_tokens = 0;
+  hdr.left_window_tokens = 52;
+  hdr.enc_layers = kEncLayers;
+  hdr.enc_dim = kEncDim;
+  hdr.enc_heads = kEncHeads;
+  hdr.enc_ffn_dim = kEncFfn;
+  hdr.ctc_vocab_size = kVocab;
+  hdr.vocab_size = kVocab;
+  hdr.dec_layers = kDecLayers;
+  hdr.dec_dim = kDecDim;
+  hdr.dec_heads = kDecHeads;
+  hdr.dec_kv_heads = kDecKvHeads;
+  hdr.dec_head_dim = kDecHeadDim;
+  hdr.dec_ffn_dim = kDecFfn;
+  hdr.rope_theta = 10000.0f;
+  hdr.rms_norm_eps = 1e-6f;
+  hdr.tok_off = tok_off;
+  hdr.tok_len = tok_len;
+  hdr.vad_off = 0;
+  hdr.vad_len = 0;
+  hdr.weights_off = weights_off;
+  hdr.weights_len = weights_len;
+  hdr.index_off = index_off;
+  hdr.index_len = index_len;
+
+  std::ofstream out(path, std::ios::binary);
+  if (!out) return false;
+  char hdr_pad[kHeaderSize]{};
+  std::memcpy(hdr_pad, &hdr, sizeof(hdr));
+  out.write(hdr_pad, sizeof(hdr_pad));
+  out.write(tok_json.data(), static_cast<std::streamsize>(tok_json.size()));
+  const size_t pad_bytes = static_cast<size_t>(weights_off - (tok_off + tok_len));
+  for (size_t i = 0; i < pad_bytes; ++i) out.put('\0');
+  out.write(reinterpret_cast<const char*>(weights.data()), static_cast<std::streamsize>(weights.size()));
+  out.write(patched_index.data(), static_cast<std::streamsize>(patched_index.size()));
+  return out.good();
+}
+
+static bool check_decoder_scratch_and_kv_growth() {
+  const auto model_path = std::filesystem::temp_directory_path() / "songyan-test-scratch-kv.syasr";
+  if (!write_synthetic_syasr(model_path)) {
+    std::fprintf(stderr, "FAIL: failed to write synthetic .syasr model\n");
+    return false;
+  }
+
+  char err[256]{};
+  syasr_model_t* model = syasr_model_open(model_path.c_str(), err, sizeof(err));
+  std::filesystem::remove(model_path);
+  if (!model) {
+    std::fprintf(stderr, "FAIL: syasr_model_open on synthetic model: %s\n", err);
+    return false;
+  }
+
+  syasr_session_t* session = syasr_session_create(model, 4);
+  if (!session) {
+    std::fprintf(stderr, "FAIL: syasr_session_create\n");
+    syasr_model_close(model);
+    return false;
+  }
+
+  // Synthesize a 2.56s speech-like signal (16 chunks of 160ms) + 0.64s silence (4 chunks)
+  // so streaming previews, pause refresh, final decode, and KV cache growth all run.
+  std::vector<int16_t> speech(16 * 2560);
+  for (size_t i = 0; i < speech.size(); ++i) {
+    const double t = static_cast<double>(i) / 16000.0;
+    const double env = 0.6 + 0.4 * std::sin(2.0 * 3.14159265 * 3.5 * t);
+    const double sig = std::sin(2.0 * 3.14159265 * (220.0 + 180.0 * std::sin(2.0 * 3.14159265 * 1.7 * t)) * t);
+    speech[i] = static_cast<int16_t>(11000.0 * env * sig);
+  }
+  const std::vector<int16_t> silence(2560, 0);
+
+  struct RunOut {
+    int preview_count = 0;
+    std::string last_preview;
+    std::string smooth;
+    std::string verbatim;
+  };
+  auto run_utterance = [&]() -> RunOut {
+    RunOut out;
+    syasr_session_begin(session, "ctx", SYASR_MODE_SMOOTH);
+    char buf[4096]{};
+    syasr_stream_result_t res{};
+    for (size_t off = 0; off < speech.size(); off += 2560) {
+      syasr_session_feed_pcm(session, speech.data() + off, 2560, buf, sizeof(buf), &res);
+      if ((res.kind == SYASR_EVENT_PARTIAL_DRAFT || res.kind == SYASR_EVENT_SPEECH_END) && res.text_len > 0) {
+        out.last_preview.assign(buf, res.text_len);
+        out.preview_count++;
+      }
+    }
+    for (int c = 0; c < 4; ++c) {
+      syasr_session_feed_pcm(session, silence.data(), silence.size(), buf, sizeof(buf), &res);
+      if ((res.kind == SYASR_EVENT_PARTIAL_DRAFT || res.kind == SYASR_EVENT_SPEECH_END) && res.text_len > 0) {
+        out.last_preview.assign(buf, res.text_len);
+        out.preview_count++;
+      }
+    }
+    size_t len = 0;
+    syasr_session_finish(session, buf, sizeof(buf), &len);
+    out.smooth.assign(buf, len);
+    syasr_session_rerun_mode(session, SYASR_MODE_VERBATIM, buf, sizeof(buf), &len);
+    out.verbatim.assign(buf, len);
+    return out;
+  };
+
+  bool ok = true;
+  // Default mode: cold run, warm scratch-reuse run, and post-trim_memory run must match identically.
+  const RunOut def1 = run_utterance();
+  const RunOut def2 = run_utterance();
+  syasr_session_trim_memory(session);
+  const RunOut def3 = run_utterance();
+
+  if (def1.preview_count < 2 || def1.smooth.size() < 60 || def1.verbatim.size() < 60 ||
+      def1.smooth == def1.verbatim) {
+    std::fprintf(stderr, "FAIL: expected multi-step previews (%d) and >48-token transcripts (smooth=%zu, verbatim=%zu)\n",
+                 def1.preview_count, def1.smooth.size(), def1.verbatim.size());
+    ok = false;
+  }
+  if (def1.last_preview != def2.last_preview || def1.smooth != def2.smooth || def1.verbatim != def2.verbatim ||
+      def1.last_preview != def3.last_preview || def1.smooth != def3.smooth || def1.verbatim != def3.verbatim) {
+    std::fprintf(stderr, "FAIL: default mode transcripts diverged across scratch reuse / trim_memory\n");
+    ok = false;
+  }
+
+  // Low-memory mode (Q8_G32 KV + per-utterance DecoderScratch release): cold, warm, and post-trim must match.
+  syasr_session_set_low_memory(session, 1);
+  const RunOut low1 = run_utterance();
+  const RunOut low2 = run_utterance();
+  syasr_session_trim_memory(session);
+  const RunOut low3 = run_utterance();
+
+  if (low1.preview_count < 2 || low1.smooth.size() < 60 || low1.verbatim.size() < 60 ||
+      low1.smooth == low1.verbatim) {
+    std::fprintf(stderr, "FAIL: low_memory expected multi-step previews (%d) and >48-token transcripts (smooth=%zu, verbatim=%zu)\n",
+                 low1.preview_count, low1.smooth.size(), low1.verbatim.size());
+    ok = false;
+  }
+  if (low1.last_preview != low2.last_preview || low1.smooth != low2.smooth || low1.verbatim != low2.verbatim ||
+      low1.last_preview != low3.last_preview || low1.smooth != low3.smooth || low1.verbatim != low3.verbatim) {
+    std::fprintf(stderr, "FAIL: low_memory mode transcripts diverged across scratch release / trim_memory\n");
+    ok = false;
+  }
+
+  // Switching back to default mode must release Q8 KV + scratch and match def1 identically.
+  syasr_session_set_low_memory(session, 0);
+  const RunOut def4 = run_utterance();
+  if (def4.last_preview != def1.last_preview || def4.smooth != def1.smooth || def4.verbatim != def1.verbatim) {
+    std::fprintf(stderr, "FAIL: switching back from low_memory diverged from default mode\n");
+    ok = false;
+  }
+
+  syasr_session_trim_memory(session);
+  syasr_session_destroy(session);
+  syasr_model_close(model);
+  return ok;
+}
+
 int main(int argc, char** argv) {
   if (!check_dictation_numbers() || !check_english_numbers() || !check_display_format() ||
-      !check_ending()) return 1;
+      !check_ending() || !check_decoder_scratch_and_kv_growth()) return 1;
   if (argc < 2) return 0;
   if (std::string_view(argv[1]) == "--editor") return argc == 3 && check_standalone_editor(argv[2]) && check_nested_index(argv[2]) ? 0 : 1;
   char err[256] = {0};

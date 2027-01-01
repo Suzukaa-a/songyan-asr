@@ -3134,6 +3134,30 @@ struct syasr_session {
   size_t audio_end_kv_pos = 0;
   bool has_prefilled_audio = false;
 
+  // Reusable per-session scratch buffers for decoder_steps_batch (avoids per-call mmap/munmap churn).
+  struct DecoderScratch {
+    MmapBuf<float> x;
+    MmapBuf<float> h;
+    MmapBuf<float> q;
+    MmapBuf<float> k;
+    MmapBuf<float> v;
+    MmapBuf<float> attn_out;
+    MmapBuf<float> o_buf;
+    MmapBuf<float> gate;
+
+    void release() {
+      x.release();
+      h.release();
+      q.release();
+      k.release();
+      v.release();
+      attn_out.release();
+      o_buf.release();
+      gate.release();
+    }
+  };
+  DecoderScratch dec_scratch;
+
   // Cached decoded transcripts, speculative prefix IDs & freshness watermark
   std::string last_smooth;
   std::string last_verbatim;
@@ -3597,13 +3621,17 @@ void ensure_kv_capacity(syasr_session& s, size_t need_tokens) {
   const bool buf_ready = want_q8 ? (!s.kv_q8.empty() && !s.kv_sc.empty()) : !s.kv_f16.empty();
   if (s.kv_is_q8 == want_q8 && buf_ready && s.kv_capacity >= capped) return;
 
-  const size_t new_cap = std::min(syasr_model::kMaxSeq, ((capped + 31) / 32) * 32);
+  const size_t min_cap = ((capped + 31) / 32) * 32;
+  const size_t grown_cap = (s.kv_is_q8 == want_q8 && buf_ready && s.kv_capacity > 0)
+                               ? std::max(min_cap, s.kv_capacity * 2)
+                               : min_cap;
+  const size_t new_cap = std::min(syasr_model::kMaxSeq, ((grown_cap + 31) / 32) * 32);
   if (want_q8) {
     s.kv_f16.release();
     MmapBuf<int8_t> new_q8;
     MmapBuf<uint16_t> new_sc;
-    new_q8.assign_zero(2 * n_layers * new_cap * stride);
-    new_sc.assign_zero(2 * n_layers * new_cap * sc_stride);
+    new_q8.resize(2 * n_layers * new_cap * stride);
+    new_sc.resize(2 * n_layers * new_cap * sc_stride);
     if (s.kv_is_q8 && !s.kv_q8.empty() && s.kv_len > 0 && s.kv_capacity > 0) {
       const size_t copy_t = std::min(s.kv_len, new_cap);
       for (size_t kv = 0; kv < 2; ++kv) {
@@ -3623,7 +3651,7 @@ void ensure_kv_capacity(syasr_session& s, size_t need_tokens) {
     s.kv_q8.release();
     s.kv_sc.release();
     MmapBuf<uint16_t> new_f16;
-    new_f16.assign_zero(2 * n_layers * new_cap * stride);
+    new_f16.resize(2 * n_layers * new_cap * stride);
     if (!s.kv_is_q8 && !s.kv_f16.empty() && s.kv_len > 0 && s.kv_capacity > 0) {
       const size_t copy_t = std::min(s.kv_len, new_cap);
       for (size_t kv = 0; kv < 2; ++kv) {
@@ -3665,15 +3693,20 @@ void decoder_steps_batch(
   const size_t B = std::min(batch, syasr_model::kMaxSeq - base_pos);
   ensure_kv_capacity(s, base_pos + B);
 
-  MmapBuf<float> x(B * dd);
+  auto prep_scratch = [](MmapBuf<float>& buf, size_t need) -> MmapBuf<float>& {
+    buf.resize(0);
+    buf.resize(need);
+    return buf;
+  };
+  MmapBuf<float>& x = prep_scratch(s.dec_scratch.x, B * dd);
   std::memcpy(x.data(), emb_batch, B * dd * sizeof(float));
-  MmapBuf<float> h(B * dd);
-  MmapBuf<float> q(B * n_heads * hd);
-  MmapBuf<float> k(B * n_kv * hd);
-  MmapBuf<float> v(B * n_kv * hd);
-  MmapBuf<float> attn_out(B * n_heads * hd);
-  MmapBuf<float> o_buf(B * dd);
-  MmapBuf<float> gate(B * ffn);
+  MmapBuf<float>& h = prep_scratch(s.dec_scratch.h, B * dd);
+  MmapBuf<float>& q = prep_scratch(s.dec_scratch.q, B * n_heads * hd);
+  MmapBuf<float>& k = prep_scratch(s.dec_scratch.k, B * n_kv * hd);
+  MmapBuf<float>& v = prep_scratch(s.dec_scratch.v, B * n_kv * hd);
+  MmapBuf<float>& attn_out = prep_scratch(s.dec_scratch.attn_out, B * n_heads * hd);
+  MmapBuf<float>& o_buf = prep_scratch(s.dec_scratch.o_buf, B * dd);
+  MmapBuf<float>& gate = prep_scratch(s.dec_scratch.gate, B * ffn);
 
   const size_t n_layers = m.hdr.dec_layers;
   const size_t kv_stride = n_kv * hd;
@@ -3730,8 +3763,10 @@ void decoder_steps_batch(
     }
 
     // Causal GQA attention over 0..(base_pos + b) reading FP16 or Q8_G32 KV-cache.
+    static_assert(syasr_model::kMaxSeq * sizeof(float) <= 16384,
+                  "decoder attention scores stack buffer must stay <= 16 KiB");
     s.pool->parallel_for(B * n_heads, [&](size_t idx0, size_t idx1) {
-      std::vector<float> scores(base_pos + B);
+      float scores[syasr_model::kMaxSeq];
       const size_t hd_ng = hd / 32;
       int8_t q_i8[256];
       float q_sc[8];
@@ -4434,6 +4469,7 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
         s.kv_capacity = 0;
         s.kv_len = 0;
         s.has_prefilled_audio = false;
+        s.dec_scratch.release();
         purge_platform_memory();
       }
       return cached;
@@ -4568,6 +4604,7 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
       s.kv_capacity = 0;
       s.kv_len = 0;
       s.has_prefilled_audio = false;
+      s.dec_scratch.release();
       purge_platform_memory();
     }
     return emitted;
@@ -4580,6 +4617,10 @@ std::string run_full_utterance_decode(syasr_session& s, bool is_preview = false,
   build_aligned_token_confs(m, gen_top3, text, s.last_token_confs);
   if (!is_preview || from_pause) {
     collect_sparse_nbest(s, gen_ids, gen_top3, text, max_toks);
+  }
+  if (!is_preview && s.low_memory) {
+    s.dec_scratch.release();
+    purge_platform_memory();
   }
   return text;
 }
@@ -4932,13 +4973,14 @@ int syasr_session_feed_pcm(
     std::string draft = run_full_utterance_decode(*session, /*is_preview=*/true, /*from_pause=*/want_pause_refresh);
     if (session->low_memory) {
       // Keep cached transcripts, speculative prefix IDs, and Conv2D chunk cache,
-      // while returning temporary decoder KV pages to XNU immediately.
+      // while returning temporary decoder KV and scratch pages to XNU immediately.
       session->kv_f16.release();
       session->kv_q8.release();
       session->kv_sc.release();
       session->kv_capacity = 0;
       session->kv_len = 0;
       session->has_prefilled_audio = false;
+      session->dec_scratch.release();
       purge_platform_memory();
     }
     if (!draft.empty()) {
@@ -4986,6 +5028,10 @@ int syasr_session_rerun_mode(
   } else if (session->has_prefilled_audio) {
     // True KV-cache pointer rollback: zero audio re-encoding!
     result = decode_from_audio_end(*session, new_mode);
+    if (session->low_memory) {
+      session->dec_scratch.release();
+      purge_platform_memory();
+    }
     if (new_mode == SYASR_MODE_VERBATIM) session->last_verbatim = result;
     else session->last_smooth = result;
   } else {
@@ -5010,6 +5056,7 @@ void syasr_session_trim_memory(syasr_session_t* session) {
   session->kv_len = 0;
   session->audio_end_kv_pos = 0;
   session->has_prefilled_audio = false;
+  session->dec_scratch.release();
   session->last_smooth.clear();
   session->last_smooth.shrink_to_fit();
   session->last_verbatim.clear();
@@ -5047,6 +5094,7 @@ void syasr_session_set_low_memory(syasr_session_t* session, int enabled) {
     session->kv_capacity = 0;
     session->kv_len = 0;
     session->has_prefilled_audio = false;
+    session->dec_scratch.release();
     purge_platform_memory();
   }
 }
