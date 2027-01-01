@@ -59,6 +59,10 @@ if(SONGYAN_ASR_BUILD_TESTS)
   target_link_libraries(test_syasr_runtime PRIVATE songyan_asr)
   add_test(NAME syasr_runtime_smoke COMMAND test_syasr_runtime)
 
+  add_executable(test_mobile_audio tests/test_mobile_audio.cc)
+  target_link_libraries(test_mobile_audio PRIVATE songyan_speech)
+  add_test(NAME mobile_audio COMMAND test_mobile_audio)
+
   add_executable(syasr_bench tests/bench_wav.cc)
   target_link_libraries(syasr_bench PRIVATE songyan_asr)
 endif()
