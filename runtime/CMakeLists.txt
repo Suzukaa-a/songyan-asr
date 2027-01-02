@@ -56,7 +56,7 @@ endif()
 if(SONGYAN_ASR_BUILD_TESTS)
   enable_testing()
   add_executable(test_syasr_runtime tests/test_runtime.cc)
-  target_link_libraries(test_syasr_runtime PRIVATE songyan_asr)
+  target_link_libraries(test_syasr_runtime PRIVATE songyan_asr songyan_speech)
   add_test(NAME syasr_runtime_smoke COMMAND test_syasr_runtime)
 
   add_executable(syasr_bench tests/bench_wav.cc)
