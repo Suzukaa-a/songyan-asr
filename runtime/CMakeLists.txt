@@ -44,7 +44,7 @@ else()
 endif()
 
 # Post-processing / punctuation editor runtime (.sypost).
-add_library(songyan_asr STATIC src/syasr_engine.cc src/syasr_corrector.cc)
+add_library(songyan_asr STATIC src/syasr_engine.cc)
 target_include_directories(songyan_asr PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(songyan_asr PUBLIC Threads::Threads)
 if(MSVC)
